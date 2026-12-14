@@ -3,14 +3,19 @@ services:
     name: drape-tryon-server
     runtime: node
     plan: free
+    rootDir: server
     buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /health
     envVars:
+      - key: PROVIDER
+        value: kie
+      - key: KIE_API_KEY
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
-        value: gemini-2.5-flash-image
+        value: gemini-3.1-flash-lite-image
       - key: ALLOWED_ORIGINS
         sync: false
       - key: RATE_LIMIT_PER_HOUR

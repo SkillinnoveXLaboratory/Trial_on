@@ -82,7 +82,7 @@ export default function App() {
           <li><b>Sign in</b><span>Demo account is prefilled</span></li>
           <li><b>Choose a garment</b><span>Local catalogue, one tap</span></li>
           <li><b>Front camera auto-scan</b><span>Pose lock and auto capture</span></li>
-          <li><b>Google AI generates the look</b><span>Nano Banana image model</span></li>
+          <li><b>AI generates the look</b><span>Seedream / Gemini image models</span></li>
           <li><b>Compare, save, share</b><span>Before/after slider</span></li>
         </ol>
         <div className={`srv ${server.state}`}><span className="dot" />API {server.state === 'online' ? `online · ${server.model || ''}` : server.state === 'checking' ? 'checking…' : server.state === 'unconfigured' ? 'online · key missing' : 'offline (demo preview)'}</div>
@@ -174,7 +174,7 @@ function Splash() {
       <h1>Drape</h1>
       <p>AI Virtual Try-On</p>
       <div className="splash-bar"><i /></div>
-      <small>Powered by Google AI image generation</small>
+      <small>Powered by AI image generation</small>
     </div>
   )
 }
@@ -347,11 +347,11 @@ function Consent({ setConsent, replace, back, garment }) {
         <p className="sub">To show <b>{garment?.name || 'the outfit'}</b> on you, we need one photo of you.</p>
         <ul className="bullets">
           <li><Camera size={18} /><div><b>One front-camera photo</b><span>Face and shoulders, plain background works best.</span></div></li>
-          <li><Sparkles size={18} /><div><b>Sent to Google’s AI image service</b><span>Your photo and the garment image are sent to Google (Gemini / Flow image models) to create the preview. Google’s terms apply.</span></div></li>
+          <li><Sparkles size={18} /><div><b>Sent to an AI image service</b><span>Your photo and the garment image are sent to our AI partners (ByteDance Seedream via Kie.ai, or Google Gemini) only to create the preview. Their terms apply. Uploaded copies are deleted automatically within 24 hours.</span></div></li>
           <li><Lock size={18} /><div><b>Not stored on our servers</b><span>Our server passes the images on and keeps no copy. Saved looks stay on this phone only.</span></div></li>
           <li><Trash2 size={18} /><div><b>You stay in control</b><span>Delete your looks or withdraw consent at any time from your Profile.</span></div></li>
         </ul>
-        <label className="check-row"><input type="checkbox" checked={agree} onChange={e => setAgree(e.target.checked)} /><i>{agree && <Check size={13} strokeWidth={3} />}</i>I agree to send my photo to Google’s AI service to make my try-on preview.</label>
+        <label className="check-row"><input type="checkbox" checked={agree} onChange={e => setAgree(e.target.checked)} /><i>{agree && <Check size={13} strokeWidth={3} />}</i>I agree to send my photo to the AI service to make my try-on preview.</label>
         <button className="btn-primary" disabled={!agree} onClick={() => { setConsent(true); replace('camera') }}>Agree &amp; open camera</button>
         <button className="btn-ghost" onClick={back}>Not now</button>
       </div>
@@ -532,7 +532,7 @@ function Review({ photo, garment, replace }) {
 }
 
 /* ---------------- processing (calls the API) ---------------- */
-const STEPS = ['Scanning face & body pose', 'Reading garment shape & fabric', 'Generating with Google AI', 'Matching light & finishing']
+const STEPS = ['Scanning face & body pose', 'Reading garment shape & fabric', 'Generating your look with AI', 'Matching light & finishing']
 
 function Processing({ photo, garment, setResult, replace, back, saveLook, notify }) {
   const [step, setStep] = useState(0)
@@ -543,8 +543,8 @@ function Processing({ photo, garment, setResult, replace, back, saveLook, notify
 
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
 
-  const finish = useCallback(async (image, mode, note) => {
-    const res = { image, photo, garment, mode, note, at: Date.now() }
+  const finish = useCallback(async (image, mode, model) => {
+    const res = { image, photo, garment, mode, model, at: Date.now() }
     setResult(res)
     saveLook(res)
     replace('result')
@@ -676,7 +676,7 @@ function Result({ result, reset, replace, go, notify, setGarment }) {
         <div className="result-frame">
           {view === 'compare' ? <Compare before={result.photo} after={result.image} /> : <img className="full" src={result.image} alt="Try-on result" />}
           <span className={`mode ${result.mode}`}>
-            {result.mode === 'ai' ? <><Sparkles size={12} /> Generated with Google AI</> : result.mode === 'flow' ? <><ExternalLink size={12} /> Imported from Google Flow</> : <><Info size={12} /> Offline demo preview</>}
+            {result.mode === 'ai' ? <><Sparkles size={12} /> Generated with AI{result.model ? ` · ${result.model.split(' ')[0]}` : ''}</> : result.mode === 'flow' ? <><ExternalLink size={12} /> Imported from Google Flow</> : <><Info size={12} /> Offline demo preview</>}
           </span>
         </div>
 
@@ -815,7 +815,7 @@ function Profile({ user, setUser, consent, setConsent, history, setHistory, like
 
         <h3 className="group">Privacy</h3>
         <div className="list">
-          <div className="li"><ShieldCheck size={18} /><div className="grow"><b>Photo consent</b><small>{consent ? 'Given. Photos may be sent to Google AI' : 'Not given'}</small></div>
+          <div className="li"><ShieldCheck size={18} /><div className="grow"><b>Photo consent</b><small>{consent ? 'Given. Photos may be sent to the AI service' : 'Not given'}</small></div>
             <label className="switch"><input type="checkbox" checked={consent} onChange={e => { setConsent(e.target.checked); notify(e.target.checked ? 'Consent given' : 'Consent withdrawn') }} /><i /></label></div>
           <button className="li" onClick={() => { setHistory([]); notify('All looks deleted') }}><Trash2 size={18} /><div className="grow"><b>Delete my looks</b><small>Removes all saved results from this phone</small></div><ChevronRight size={16} /></button>
         </div>

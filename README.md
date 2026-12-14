@@ -2,7 +2,7 @@
 
 ```
 Prototype/   React + Vite web app styled as an Android phone   → deploy on Vercel
-server/      server.js (Express) that calls Google's Gemini image model → deploy on Render
+server/      server.js (Express): Seedream via Kie.ai or Google Gemini → deploy on Render
 ```
 
 ## Demo flow
@@ -16,8 +16,11 @@ screen (copy the prompt, download both images, open Flow, import the result). Th
 1. Push `server/` to a GitHub repo (or set it as the root directory of a monorepo).
 2. Render → New → Web Service (or Blueprint with `render.yaml`). Build `npm install`, start `npm start`, Node 20+.
 3. Environment variables (see `.env.example`):
-   - `GEMINI_API_KEY`: from https://aistudio.google.com/apikey
-   - `GEMINI_MODEL`: default `gemini-2.5-flash-image`. Change it to a newer Nano Banana model name when you want to.
+   - `PROVIDER`: `kie` (ByteDance Seedream 4.0 Edit, about $0.025/image) or `gemini` (Google, about $0.034/image)
+   - `KIE_API_KEY`: from https://kie.ai/api-key (needed for `kie`)
+   - `GEMINI_API_KEY`: from https://aistudio.google.com/apikey (needed for `gemini`). If both keys are set,
+     the other provider is tried automatically when the main one fails (`FALLBACK=off` disables this).
+   - `GEMINI_MODEL`: default `gemini-3.1-flash-lite-image`
    - `ALLOWED_ORIGINS`: your Vercel URL, e.g. `https://drape-tryon.vercel.app`
    - `RATE_LIMIT_PER_HOUR`, `DAILY_LIMIT`, `MAX_IMAGE_MB` (optional)
 4. Check `https://<service>.onrender.com/health` → `"configured": true`.
@@ -36,8 +39,9 @@ Local: `cd server && cp .env.example .env && npm install && npm run dev` (port 8
 { "personImage": "data:image/jpeg;base64,...", "garmentImage": "data:image/jpeg;base64,...",
   "garment": { "id": "rust-bomber", "name": "Rust Bomber Jacket", "type": "bomber jacket", "full": false } }
 ```
-→ `{ "image": "data:image/png;base64,...", "model": "gemini-2.5-flash-image", "ms": 9800 }`
+→ `{ "image": "data:image/png;base64,...", "provider": "kie", "model": "seedream-v4-edit (Kie.ai)", "ms": 14000 }`
 
-`GET /health` → `{ ok, configured, model, usedToday, dailyLimit }`
+`GET /health` → `{ ok, configured, provider, model, fallback, usedToday, dailyLimit }`
 
-Images go straight to Google and are never written to disk on the server.
+The server never writes images to disk. With Kie.ai, input photos go to Kie.ai's temporary file store
+(deleted after 24 hours) because their API only accepts image URLs.
