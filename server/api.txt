@@ -1,2 +1,0 @@
-$env:KIE_API_KEY='690c6203c6df9d5af3341d4a82c36824'
-npx.cmd skills add https://kie.ai
