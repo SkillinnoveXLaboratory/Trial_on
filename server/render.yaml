@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: drape-tryon-server
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash-image
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: RATE_LIMIT_PER_HOUR
+        value: "30"
+      - key: DAILY_LIMIT
+        value: "400"

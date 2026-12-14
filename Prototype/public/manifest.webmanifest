@@ -1,0 +1,9 @@
+{
+  "name": "Drape – AI Virtual Try-On",
+  "short_name": "Drape",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#0b0b0f",
+  "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}
