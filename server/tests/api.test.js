@@ -1,0 +1,496 @@
+// End-to-end API tests: in-memory MongoDB, mocked AI (MOCK_AI=1), fake Vast.ai and fake GPU worker.
+//   npm test
+import { after, before, describe, test } from 'node:test'
+import assert from 'node:assert/strict'
+
+process.env.NODE_ENV = 'test'
+process.env.MOCK_AI = '1'
+process.env.JWT_SECRET = 'test-secret-test-secret-test-secret-123456'
+process.env.WORKER_TOKEN = 'worker-token-for-tests-1234567890'
+process.env.MONGOMS_VERSION ??= '7.0.24'
+
+const { MongoMemoryServer } = await import('mongodb-memory-server')
+const mongoose = (await import('mongoose')).default
+const mongod = await MongoMemoryServer.create()
+process.env.MONGODB_URI = mongod.getUri()
+
+const { createApp, seedDemoCatalogue } = await import('../src/app.js')
+const { User, Job, GpuServer, Product, Image, Settings, Transaction } = await import('../src/models.js')
+const { hashPassword } = await import('../src/auth.js')
+const { clearSettingsCache } = await import('../src/services.js')
+const { setVastClient, normaliseOffers } = await import('../src/vast.js')
+const gpu = await import('../src/gpu.js')
+
+let server
+let base
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(200, 7)])
+const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypisom'), Buffer.alloc(3000, 1)])
+const PERSON = `data:image/png;base64,${PNG.toString('base64')}`
+
+async function api(method, path, { token, body, form, headers = {} } = {}) {
+  const res = await fetch(base + path, {
+    method,
+    headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers },
+    body: form || (body ? JSON.stringify(body) : undefined),
+  })
+  const type = res.headers.get('content-type') || ''
+  const data = type.includes('json') ? await res.json() : Buffer.from(await res.arrayBuffer())
+  return { status: res.status, data, headers: res.headers }
+}
+const productForm = (fields, img = PNG) => {
+  const f = new FormData()
+  for (const [k, v] of Object.entries(fields)) f.append(k, String(v))
+  if (img) f.append('image', new Blob([img], { type: 'image/png' }), 'g.png')
+  return f
+}
+async function register(email, extra = {}) {
+  const r = await api('POST', '/api/auth/register', { body: { name: 'Org Owner', orgName: 'Shop ' + email, email, password: 'secret123', ...extra } })
+  assert.equal(r.status, 201, JSON.stringify(r.data))
+  return r.data
+}
+async function waitFor(fn, ms = 4000) {
+  const end = Date.now() + ms
+  for (;;) {
+    const v = await fn()
+    if (v) return v
+    if (Date.now() > end) throw new Error('timeout waiting')
+    await new Promise(r => setTimeout(r, 50))
+  }
+}
+async function setSettings(set) {
+  await Settings.updateOne({ _id: 'global' }, { $set: set }, { upsert: true })
+  clearSettingsCache()
+}
+
+let admin
+let adminToken
+
+before(async () => {
+  await mongoose.connect(process.env.MONGODB_URI)
+  await Promise.all(mongoose.modelNames().map(n => mongoose.model(n).init()))
+  await seedDemoCatalogue()
+  server = createApp().listen(0)
+  base = `http://127.0.0.1:${server.address().port}`
+  admin = await User.create({ name: 'Super Admin', email: 'admin@test.dev', role: 'super_admin', passwordHash: await hashPassword('admin1234') })
+  const r = await api('POST', '/api/auth/login', { body: { email: 'admin@test.dev', password: 'admin1234', as: 'admin' } })
+  assert.equal(r.status, 200)
+  adminToken = r.data.token
+})
+
+after(async () => {
+  server?.close()
+  await mongoose.disconnect()
+  await mongod.stop()
+})
+
+describe('auth', () => {
+  test('register gives welcome credits, login, me, wrong password', async () => {
+    const reg = await register('a@shop.dev')
+    assert.equal(reg.user.role, 'org')
+    assert.equal(reg.user.credits, 10)
+    assert.equal(reg.user.passwordHash, undefined)
+    const dup = await api('POST', '/api/auth/register', { body: { name: 'X Y', orgName: 'Shop', email: 'A@shop.dev', password: 'secret123' } })
+    assert.equal(dup.status, 409)
+    const weak = await api('POST', '/api/auth/register', { body: { name: 'X Y', orgName: 'Shop', email: 'w@shop.dev', password: 'short' } })
+    assert.equal(weak.status, 400)
+    const bad = await api('POST', '/api/auth/login', { body: { email: 'a@shop.dev', password: 'nope12345' } })
+    assert.equal(bad.status, 401)
+    const ok = await api('POST', '/api/auth/login', { body: { email: 'a@shop.dev', password: 'secret123', as: 'org' } })
+    assert.equal(ok.status, 200)
+    const me = await api('GET', '/api/auth/me', { token: ok.data.token })
+    assert.equal(me.data.user.email, 'a@shop.dev')
+  })
+
+  test('admin cannot sign in to the app, org cannot sign in to the admin panel', async () => {
+    const a = await api('POST', '/api/auth/login', { body: { email: 'admin@test.dev', password: 'admin1234', as: 'org' } })
+    assert.equal(a.status, 403)
+    const o = await api('POST', '/api/auth/login', { body: { email: 'a@shop.dev', password: 'secret123', as: 'admin' } })
+    assert.equal(o.status, 403)
+  })
+
+  test('change password signs out other sessions', async () => {
+    const { token } = await register('pw@shop.dev')
+    const r = await api('POST', '/api/auth/change-password', { token, body: { currentPassword: 'secret123', newPassword: 'newpass123' } })
+    assert.equal(r.status, 200)
+    assert.equal((await api('GET', '/api/auth/me', { token })).status, 401)
+    assert.equal((await api('GET', '/api/auth/me', { token: r.data.token })).status, 200)
+  })
+
+  test('tampered token is rejected', async () => {
+    const r = await api('GET', '/api/auth/me', { token: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.bad' })
+    assert.equal(r.status, 401)
+  })
+})
+
+describe('organisation catalogue is private', () => {
+  test('create, list, edit, delete only own garments', async () => {
+    const A = await register('cat-a@shop.dev')
+    const B = await register('cat-b@shop.dev')
+    const c = await api('POST', '/api/products', { token: A.token, form: productForm({ name: 'Blue Kurta', category: 'Ethnic', type: 'kurta', price: 999, color: '#1144aa' }) })
+    assert.equal(c.status, 201, JSON.stringify(c.data))
+    const id = c.data.product._id
+    assert.match(c.data.product.image, /^\/api\/images\/[a-f0-9]{24}$/)
+    const img = await api('GET', c.data.product.image)
+    assert.equal(img.status, 200)
+    assert.equal(img.headers.get('content-type'), 'image/png')
+
+    assert.equal((await api('GET', '/api/products', { token: A.token })).data.products.length, 1)
+    assert.equal((await api('GET', '/api/products', { token: B.token })).data.products.length, 0)
+    assert.equal((await api('PUT', `/api/products/${id}`, { token: B.token, form: productForm({ name: 'Hacked' }, null) })).status, 404)
+    assert.equal((await api('DELETE', `/api/products/${id}`, { token: B.token })).status, 404)
+
+    const fake = await api('POST', '/api/products', { token: A.token, form: productForm({ name: 'Bad file' }, Buffer.from('<?php echo 1; ?> not an image at all')) })
+    assert.equal(fake.status, 400)
+
+    const e = await api('PUT', `/api/products/${id}`, { token: A.token, form: productForm({ name: 'Blue Kurta v2', status: 'hidden' }, null) })
+    assert.equal(e.data.product.name, 'Blue Kurta v2')
+    assert.equal((await api('DELETE', `/api/products/${id}`, { token: A.token })).status, 200)
+    assert.equal(await Image.countDocuments({ owner: A.user._id }), 0)
+  })
+
+  test('guest sees the public demo catalogue only', async () => {
+    const r = await api('GET', '/api/products/public')
+    assert.equal(r.status, 200)
+    assert.equal(r.data.products.length, 13)
+    assert.ok(r.data.products.every(p => p.org === null))
+  })
+})
+
+describe('photo try-on and credits', () => {
+  test('org try-on debits credits, refuses when empty, cannot use another org garment', async () => {
+    const A = await register('try-a@shop.dev')
+    const B = await register('try-b@shop.dev')
+    const p = (await api('POST', '/api/products', { token: A.token, form: productForm({ name: 'Red Shirt', category: 'Shirts' }) })).data.product
+    const ok = await api('POST', '/api/tryon/photo', { token: A.token, body: { personImage: PERSON, productId: p._id } })
+    assert.equal(ok.status, 200, JSON.stringify(ok.data))
+    assert.match(ok.data.image, /^data:image\/png;base64,/)
+    assert.equal(ok.data.balance, 9)
+    assert.equal((await api('POST', '/api/tryon/photo', { token: B.token, body: { personImage: PERSON, productId: p._id } })).status, 404)
+
+    await User.updateOne({ _id: A.user._id }, { credits: 0 })
+    const empty = await api('POST', '/api/tryon/photo', { token: A.token, body: { personImage: PERSON, productId: p._id } })
+    assert.equal(empty.status, 402)
+    assert.equal(empty.data.code, 'INSUFFICIENT_CREDITS')
+  })
+
+  test('failed try-on refunds the credit', async () => {
+    const A = await register('refund@shop.dev')
+    const p = (await api('POST', '/api/products', { token: A.token, form: productForm({ name: 'Ghost Tee' }) })).data.product
+    await Image.deleteMany({ owner: A.user._id }) // garment image gone → generation fails after the debit
+    const r = await api('POST', '/api/tryon/photo', { token: A.token, body: { personImage: PERSON, productId: p._id } })
+    assert.equal(r.status, 404)
+    assert.equal((await User.findById(A.user._id)).credits, 10)
+    const kinds = (await Transaction.find({ org: A.user._id }).sort({ createdAt: 1 })).map(t => t.kind)
+    assert.deepEqual(kinds, ['welcome', 'tryon_photo', 'refund'])
+  })
+
+  test('rejects a non-image person photo', async () => {
+    const A = await register('badimg@shop.dev')
+    const p = (await api('POST', '/api/products', { token: A.token, form: productForm({ name: 'Tee' }) })).data.product
+    const r = await api('POST', '/api/tryon/photo', { token: A.token, body: { personImage: 'data:image/png;base64,' + Buffer.from('hello world, not a png').toString('base64'), productId: p._id } })
+    assert.equal(r.status, 400)
+  })
+
+  test('guest daily limit per device', async () => {
+    await setSettings({ guestDailyLimit: 2 })
+    const pub = (await api('GET', '/api/products/public')).data.products[0]
+    const h = { 'X-Device-Id': 'device-test-0001' }
+    // demo images live on the Unsplash CDN; stub the fetch so tests stay offline
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (url, init) => (String(url).startsWith('https://images.unsplash.com') ? Promise.resolve(new Response(PNG, { headers: { 'content-type': 'image/png' } })) : realFetch(url, init))
+    try {
+      for (let i = 0; i < 2; i++) {
+        const r = await api('POST', '/api/tryon/photo', { headers: h, body: { personImage: PERSON, productId: pub._id } })
+        assert.equal(r.status, 200, JSON.stringify(r.data))
+        assert.equal(r.data.guest.used, i + 1)
+      }
+      const third = await api('POST', '/api/tryon/photo', { headers: h, body: { personImage: PERSON, productId: pub._id } })
+      assert.equal(third.status, 429)
+      assert.equal(third.data.code, 'GUEST_LIMIT')
+      const other = await api('POST', '/api/tryon/photo', { headers: { 'X-Device-Id': 'device-test-0002' }, body: { personImage: PERSON, productId: pub._id } })
+      assert.equal(other.status, 200)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+})
+
+describe('credit requests and admin', () => {
+  test('org requests credits, admin approves with an edited amount, cannot approve twice', async () => {
+    const A = await register('req@shop.dev')
+    const rq = await api('POST', '/api/credits/requests', { token: A.token, body: { amount: 100, note: 'Diwali sale' } })
+    assert.equal(rq.status, 201)
+    const list = await api('GET', '/api/admin/credit-requests?status=pending', { token: adminToken })
+    assert.ok(list.data.requests.some(r => r._id === rq.data.request._id))
+    const ap = await api('POST', `/api/admin/credit-requests/${rq.data.request._id}/approve`, { token: adminToken, body: { amount: 80, note: 'Paid via UPI' } })
+    assert.equal(ap.status, 200)
+    assert.equal(ap.data.balance, 90)
+    assert.equal((await api('POST', `/api/admin/credit-requests/${rq.data.request._id}/approve`, { token: adminToken })).status, 409)
+    const mine = await api('GET', '/api/credits', { token: A.token })
+    assert.equal(mine.data.balance, 90)
+
+    const rq2 = await api('POST', '/api/credits/requests', { token: A.token, body: { amount: 5 } })
+    assert.equal((await api('POST', `/api/admin/credit-requests/${rq2.data.request._id}/reject`, { token: adminToken, body: { note: 'Not paid' } })).status, 200)
+  })
+
+  test('org cannot reach admin routes', async () => {
+    const A = await register('nope@shop.dev')
+    assert.equal((await api('GET', '/api/admin/users', { token: A.token })).status, 403)
+    assert.equal((await api('GET', '/api/admin/gpu/overview', { token: A.token })).status, 403)
+    assert.equal((await api('GET', '/api/admin/users')).status, 401)
+  })
+
+  test('admin manages users: edit, adjust credits, suspend, delete', async () => {
+    const A = await register('manage@shop.dev')
+    const id = A.user._id
+    const search = await api('GET', '/api/admin/users?q=manage@', { token: adminToken })
+    assert.equal(search.data.users.length, 1)
+    assert.equal((await api('PUT', `/api/admin/users/${id}`, { token: adminToken, body: { orgName: 'Manage Fashions' } })).data.user.orgName, 'Manage Fashions')
+    assert.equal((await api('POST', `/api/admin/users/${id}/credits`, { token: adminToken, body: { amount: 25, note: 'bonus' } })).data.balance, 35)
+    assert.equal((await api('POST', `/api/admin/users/${id}/credits`, { token: adminToken, body: { amount: -500 } })).status, 400)
+    assert.equal((await api('POST', `/api/admin/users/${id}/credits`, { token: adminToken, body: { amount: -5 } })).data.balance, 30)
+
+    await api('POST', '/api/products', { token: A.token, form: productForm({ name: 'To be deleted' }) })
+    assert.equal((await api('PUT', `/api/admin/users/${id}`, { token: adminToken, body: { status: 'suspended' } })).status, 200)
+    const blocked = await api('GET', '/api/auth/me', { token: A.token })
+    assert.equal(blocked.status, 401) // suspension ends the session
+    const login = await api('POST', '/api/auth/login', { body: { email: 'manage@shop.dev', password: 'secret123' } })
+    assert.equal(login.status, 403)
+
+    const detail = await api('GET', `/api/admin/users/${id}`, { token: adminToken })
+    assert.equal(detail.data.products.length, 1)
+    assert.equal((await api('DELETE', `/api/admin/users/${id}`, { token: adminToken })).status, 200)
+    assert.equal(await Product.countDocuments({ org: id }), 0)
+    assert.equal((await api('DELETE', `/api/admin/users/${admin._id}`, { token: adminToken })).status, 400)
+  })
+
+  test('settings validation and stats', async () => {
+    const bad = await api('PUT', '/api/admin/settings', { token: adminToken, body: { gpu: { schedule: { start: '25:99' } } } })
+    assert.equal(bad.status, 400)
+    const inj = await api('PUT', '/api/admin/settings', { token: adminToken, body: { gpu: { onstartUrl: 'https://x.dev/a.sh; rm -rf /' } } })
+    assert.equal(inj.status, 400)
+    const ok = await api('PUT', '/api/admin/settings', { token: adminToken, body: { creditCostVideo: 4, gpu: { idleMinutes: 7, schedule: { enabled: false, days: [1, 2, 3] } } } })
+    assert.equal(ok.status, 200)
+    assert.equal(ok.data.settings.creditCostVideo, 4)
+    assert.equal(ok.data.settings.gpu.idleMinutes, 7)
+    const stats = await api('GET', '/api/admin/stats', { token: adminToken })
+    assert.equal(stats.status, 200)
+    assert.equal(stats.data.weekly.length, 7)
+    assert.ok(stats.data.users.byRole.org >= 1)
+    await setSettings({ creditCostVideo: 5, 'gpu.idleMinutes': 5 })
+  })
+})
+
+/* ---------- GPU manager with a fake Vast.ai and fake worker ---------- */
+function makeFakeVast() {
+  return {
+    instances: new Map(),
+    calls: [],
+    failStart: new Set(),
+    async listInstances() { return [...this.instances.values()].map(i => ({ ...i })) },
+    async setState(id, state) {
+      this.calls.push([state, id])
+      if (state === 'running' && this.failStart.has(id)) throw Object.assign(new Error('Vast.ai: machine unavailable'), { status: 502 })
+      const i = this.instances.get(id)
+      i.intended_status = state
+      if (state === 'stopped') i.actual_status = 'exited'
+      return { success: true }
+    },
+    async searchOffers() {
+      return [
+        { id: 11, gpu_name: 'RTX 4090', num_gpus: 1, gpu_ram: 24564, cpu_ram: 65536, reliability: 0.998, geolocation: 'Washington, US', dph_total: 0.454, cuda_max_good: 13.4, disk_space: 229 },
+        { id: 12, gpu_name: 'RTX 4090', num_gpus: 1, gpu_ram: 49152, cpu_ram: 72000, reliability: 0.99, geolocation: 'China, CN', dph_total: 0.3, cuda_max_good: 13.2, disk_space: 400 },
+        { id: 13, gpu_name: 'RTX 5090', num_gpus: 1, gpu_ram: 32607, cpu_ram: 31744, reliability: 0.999, geolocation: 'South Korea, KR', dph_total: 0.517, cuda_max_good: 13, disk_space: 500 },
+      ]
+    },
+    async createInstance(offerId, body) {
+      this.calls.push(['create', offerId, body])
+      const id = 9000 + offerId
+      this.instances.set(id, { id, actual_status: 'loading', intended_status: 'running', gpu_name: 'RTX 4090', num_gpus: 1, gpu_ram: 24564, dph_total: 0.454, public_ipaddr: '10.0.0.1', ports: {} })
+      return id
+    },
+    async destroy(id) { this.instances.delete(id); return { success: true } },
+  }
+}
+
+describe('GPU manager (Vast.ai)', () => {
+  let fake
+  let workerReady
+  let workerCalls
+  let org
+
+  const bootInstance = id => Object.assign(fake.instances.get(id), { actual_status: 'running', public_ipaddr: '10.0.0.' + (id % 250), ports: { '8000/tcp': [{ HostIp: '0.0.0.0', HostPort: String(40000 + (id % 1000)) }] } })
+  const startsOf = id => fake.calls.filter(c => c[0] === 'running' && c[1] === id).length
+  const stopsOf = id => fake.calls.filter(c => c[0] === 'stopped' && c[1] === id).length
+  const videoForm = productId => { const f = new FormData(); f.append('productId', productId); f.append('video', new Blob([MP4], { type: 'video/mp4' }), 'clip.mp4'); return f }
+
+  before(async () => {
+    fake = makeFakeVast()
+    setVastClient(fake)
+    workerReady = new Set()
+    workerCalls = []
+    gpu.setWorkerFetch(async (url, init) => {
+      workerCalls.push(url)
+      assert.equal(init.headers['X-Worker-Token'], process.env.WORKER_TOKEN)
+      const host = new URL(url).host
+      if (url.endsWith('/heartbeat')) return new Response(JSON.stringify({ ready: workerReady.has(host), busy: false }), { headers: { 'content-type': 'application/json' } })
+      if (url.endsWith('/tryon')) {
+        const form = await new Request('http://x', { method: 'POST', body: init.body }).formData()
+        assert.ok(form.get('video'))
+        assert.ok(form.get('garment'))
+        assert.match(String(form.get('prompt')), /\[image1\]/)
+        return new Response(Buffer.alloc(8000, 3), { headers: { 'content-type': 'video/mp4' } })
+      }
+      return new Response('{}', { status: 404 })
+    })
+    gpu._resetForTests()
+    org = await register('gpu@shop.dev')
+    await User.updateOne({ _id: org.user._id }, { credits: 100 })
+  })
+
+  test('offers list only shows WearAct-capable machines, cheapest first', async () => {
+    const r = await api('GET', '/api/admin/gpu/offers', { token: adminToken })
+    assert.equal(r.status, 200, JSON.stringify(r.data))
+    assert.deepEqual(r.data.offers.map(o => o.id), [11]) // CN excluded, 31 GB RAM excluded
+    const n = normaliseOffers([{ id: 1, gpu_name: 'RTX 5060 Ti', gpu_ram: 16311, cpu_ram: 99999, reliability: 1, geolocation: 'Spain, ES', dph_total: 0.1 }], { minGpuRamGb: 24, minCpuRamGb: 64, minReliability: 0.99, minCuda: 12.8, maxPricePerHour: 1, excludeCountries: [] })
+    assert.equal(n.length, 0)
+  })
+
+  test('rent adds the instance to the pool with the worker start script', async () => {
+    const r = await api('POST', '/api/admin/gpu/rent', { token: adminToken, body: { offerId: 11, label: 'primary-4090' } })
+    assert.equal(r.status, 201, JSON.stringify(r.data))
+    const create = fake.calls.find(c => c[0] === 'create')
+    assert.match(create[2].env, /-p 8000:8000/)
+    assert.match(create[2].env, /WORKER_TOKEN=worker-token-for-tests/)
+    assert.match(create[2].onstart, /onstart\.sh/)
+    assert.equal(r.data.server.vastId, 9011)
+    // simulate first boot finishing, then the idle timer stopping it
+    bootInstance(9011)
+    fake.instances.get(9011).actual_status = 'exited'
+    fake.instances.get(9011).intended_status = 'stopped'
+    await GpuServer.updateOne({ vastId: 9011 }, { intendedStatus: 'stopped', lastStatus: 'exited', lastStartAt: new Date(0) })
+  })
+
+  test('video job auto-starts the GPU, waits for the model, then finishes', async () => {
+    const product = (await api('POST', '/api/products', { token: org.token, form: productForm({ name: 'Silk Saree', category: 'Ethnic', type: 'saree' }) })).data.product
+    const st0 = await api('GET', '/api/gpu/status')
+    assert.equal(st0.data.state, 'off')
+
+    const sub = await api('POST', '/api/tryon/video', { token: org.token, form: videoForm(product._id) })
+    assert.equal(sub.status, 202, JSON.stringify(sub.data))
+    assert.equal(sub.data.balance, 95)
+    const jobId = sub.data.job._id
+
+    await gpu.tick()
+    assert.equal(startsOf(9011), 1)
+    let status = await api('GET', `/api/jobs/${jobId}`, { token: org.token })
+    assert.equal(status.data.job.status, 'starting_gpu')
+    assert.equal(status.data.gpu.state, 'starting')
+
+    bootInstance(9011) // container is up, model still loading
+    await gpu.tick()
+    assert.equal((await api('GET', `/api/jobs/${jobId}`, { token: org.token })).data.job.status, 'starting_gpu')
+
+    workerReady.add('10.0.0.11:40011') // model loaded
+    await gpu.tick()
+    const done = await waitFor(async () => {
+      const r = await api('GET', `/api/jobs/${jobId}`, { token: org.token })
+      return r.data.job.status === 'done' ? r : null
+    })
+    assert.match(done.data.job.resultUrl, /\/result\?t=/)
+    const video = await api('GET', done.data.job.resultUrl)
+    assert.equal(video.status, 200)
+    assert.equal(video.headers.get('content-type'), 'video/mp4')
+    assert.equal(video.data.length, 8000)
+    const ranged = await api('GET', done.data.job.resultUrl, { headers: { Range: 'bytes=0-99' } })
+    assert.equal(ranged.status, 206)
+    assert.equal(ranged.data.length, 100)
+    assert.equal((await api('GET', done.data.job.resultUrl.replace(/t=[^&]+/, 't=1.bad'))).status, 403)
+
+    const other = await register('gpu-other@shop.dev')
+    assert.equal((await api('GET', `/api/jobs/${jobId}`, { token: other.token })).status, 404)
+  })
+
+  test('stops the GPU after the idle time with no requests', async () => {
+    await gpu.tick()
+    assert.equal(stopsOf(9011), 0) // just used: stays on
+    gpu._setActivity(Date.now() - 6 * 60_000) // 6 min idle > 5 min limit
+    await gpu.tick()
+    assert.equal(stopsOf(9011), 1)
+    assert.equal((await api('GET', '/api/gpu/status')).data.state, 'off')
+  })
+
+  test('fails over to the next GPU when the first cannot start', async () => {
+    fake.instances.set(7001, { id: 7001, actual_status: 'exited', intended_status: 'stopped', gpu_name: 'RTX 3090', gpu_ram: 24576, dph_total: 0.21 })
+    const imp = await api('POST', '/api/admin/gpu/import', { token: adminToken, body: { vastId: 7001, label: 'backup-3090' } })
+    assert.equal(imp.status, 201, JSON.stringify(imp.data))
+    fake.failStart.add(9011) // primary's machine was taken by someone else
+    workerReady.add('10.0.0.1:40001')
+
+    const product = await Product.findOne({ org: org.user._id })
+    const sub = await api('POST', '/api/tryon/video', { token: org.token, form: videoForm(String(product._id)) })
+    assert.equal(sub.status, 202)
+    await gpu.tick()
+    assert.equal(startsOf(9011), 2) // tried the primary again
+    assert.equal(startsOf(7001), 1) // then the backup
+    bootInstance(7001)
+    await gpu.tick()
+    await waitFor(async () => (await Job.findById(sub.data.job._id)).status === 'done')
+    fake.failStart.clear()
+  })
+
+  test('master switch OFF stops everything and refunds waiting jobs', async () => {
+    const product = await Product.findOne({ org: org.user._id })
+    await GpuServer.updateMany({}, { enabled: false })
+    const before = (await User.findById(org.user._id)).credits
+    const sub = await api('POST', '/api/tryon/video', { token: org.token, form: videoForm(String(product._id)) })
+    assert.equal(sub.status, 503) // nothing enabled → not available, no charge
+    assert.equal((await User.findById(org.user._id)).credits, before)
+    await GpuServer.updateMany({}, { enabled: true })
+
+    const queued = await api('POST', '/api/tryon/video', { token: org.token, form: videoForm(String(product._id)) })
+    assert.equal(queued.status, 202)
+    // a running GPU (7001 is still up) – turning power off must stop it and refund the waiting job
+    await Job.updateOne({ _id: queued.data.job._id }, { status: 'queued' })
+    gpu._setActivity(Date.now())
+    const off = await api('POST', '/api/admin/gpu/power', { token: adminToken, body: { power: 'off' } })
+    assert.equal(off.status, 200)
+    const job = await waitFor(async () => { const j = await Job.findById(queued.data.job._id); return j.status === 'failed' ? j : null })
+    assert.equal(job.refunded, true)
+    assert.equal((await User.findById(org.user._id)).credits, before)
+    assert.ok(stopsOf(7001) >= 1)
+    assert.equal((await api('POST', '/api/tryon/video', { token: org.token, form: videoForm(String(product._id)) })).status, 503)
+    await api('POST', '/api/admin/gpu/power', { token: adminToken, body: { power: 'auto' } })
+  })
+
+  test('working-hours schedule keeps the primary on', async () => {
+    const now = new Date()
+    const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', weekday: 'short' }).formatToParts(now)
+    const day = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(parts.find(p => p.type === 'weekday').value)
+    assert.equal(gpu.inSchedule({ enabled: true, days: [day], start: '00:00', end: '23:59', timezone: 'Asia/Kolkata' }, now), true)
+    assert.equal(gpu.inSchedule({ enabled: true, days: [(day + 1) % 7], start: '00:00', end: '23:59', timezone: 'Asia/Kolkata' }, now), false)
+    assert.equal(gpu.inSchedule({ enabled: false, days: [day], start: '00:00', end: '23:59' }, now), false)
+
+    // everything stopped and idle for an hour: outside working hours nothing starts
+    for (const i of fake.instances.values()) Object.assign(i, { actual_status: 'exited', intended_status: 'stopped' })
+    await GpuServer.updateMany({}, { intendedStatus: 'stopped', lastStatus: 'exited', failures: 0, healthy: false })
+    gpu._setActivity(Date.now() - 60 * 60_000)
+    const startsBefore = startsOf(9011) + startsOf(7001)
+    await gpu.tick()
+    assert.equal(startsOf(9011) + startsOf(7001), startsBefore)
+
+    // inside working hours the primary is started even with no customers
+    await setSettings({ 'gpu.schedule': { enabled: true, days: [day], start: '00:00', end: '23:59', timezone: 'Asia/Kolkata' } })
+    await gpu.tick()
+    assert.equal(startsOf(9011) + startsOf(7001), startsBefore + 1)
+    assert.equal(fake.calls.at(-1)[1], 9011) // priority 1 is the primary
+    await setSettings({ 'gpu.schedule.enabled': false })
+  })
+
+  test('admin destroy needs the instance id as confirmation', async () => {
+    const srv = await GpuServer.findOne({ vastId: 7001 })
+    assert.equal((await api('DELETE', `/api/admin/gpu/servers/${srv._id}`, { token: adminToken, body: {} })).status, 400)
+    assert.equal((await api('DELETE', `/api/admin/gpu/servers/${srv._id}`, { token: adminToken, body: { confirm: 7001 } })).status, 200)
+    assert.equal(fake.instances.has(7001), false)
+  })
+})

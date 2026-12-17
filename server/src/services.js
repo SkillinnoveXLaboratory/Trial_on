@@ -1,0 +1,82 @@
+// Settings cache, credits ledger, audit log, guest limits.
+import { Audit, GuestUsage, Settings, Transaction, User } from './models.js'
+import { httpError } from './util.js'
+
+/* ---------- settings ---------- */
+let cached = null
+let cachedAt = 0
+export async function getSettings({ fresh = false } = {}) {
+  if (!fresh && cached && Date.now() - cachedAt < 10_000) return cached
+  let s = await Settings.findById('global').lean()
+  if (!s) s = (await Settings.create({ _id: 'global' })).toObject()
+  cached = s
+  cachedAt = Date.now()
+  return s
+}
+export function clearSettingsCache() { cached = null }
+
+/* ---------- credits (atomic; never goes below zero) ---------- */
+export async function debitCredits(orgId, cost, kind, ref = '') {
+  if (!cost) return { balance: (await User.findById(orgId).select('credits').lean())?.credits ?? 0 }
+  const user = await User.findOneAndUpdate(
+    { _id: orgId, credits: { $gte: cost } },
+    { $inc: { credits: -cost } },
+    { new: true, projection: { credits: 1 } },
+  )
+  if (!user) {
+    const exists = await User.exists({ _id: orgId })
+    if (!exists) throw httpError(404, 'Account not found')
+    throw httpError(402, `Not enough credits. This try-on needs ${cost} credit${cost > 1 ? 's' : ''}. Request more from Credits.`, 'INSUFFICIENT_CREDITS')
+  }
+  await Transaction.create({ org: orgId, delta: -cost, balanceAfter: user.credits, kind, ref })
+  return { balance: user.credits }
+}
+
+export async function addCredits(orgId, amount, kind, { by, note = '', ref = '' } = {}) {
+  if (!Number.isInteger(amount) || amount === 0) throw httpError(400, 'Amount must be a non-zero whole number')
+  const filter = amount < 0 ? { _id: orgId, credits: { $gte: -amount } } : { _id: orgId }
+  const user = await User.findOneAndUpdate(filter, { $inc: { credits: amount } }, { new: true, projection: { credits: 1 } })
+  if (!user) {
+    if (!(await User.exists({ _id: orgId }))) throw httpError(404, 'User not found')
+    throw httpError(400, 'Cannot deduct more credits than the user has')
+  }
+  await Transaction.create({ org: orgId, delta: amount, balanceAfter: user.credits, kind, by, note, ref })
+  return { balance: user.credits }
+}
+
+/* ---------- audit ---------- */
+export function audit(req, action, target = '', details) {
+  return Audit.create({
+    actor: req.user?._id,
+    actorName: req.user?.name,
+    action,
+    target: String(target || ''),
+    details,
+    ip: req.ip,
+  }).catch(e => console.error('[audit]', e.message))
+}
+
+/* ---------- guest limit (per device per day, stored so restarts don't reset it) ---------- */
+export async function useGuestQuota(guest, limit) {
+  if (limit <= 0) throw httpError(403, 'Guest try-on is turned off. Please sign in with your organisation.', 'GUEST_DISABLED')
+  const day = new Date().toISOString().slice(0, 10)
+  const key = `${day}:${guest}`
+  const doc = await GuestUsage.findOneAndUpdate(
+    { key, count: { $lt: limit } },
+    { $inc: { count: 1 }, $setOnInsert: { expireAt: new Date(Date.now() + 2 * 86400_000) } },
+    { new: true, upsert: true },
+  ).catch(e => {
+    if (e.code === 11000) return null // limit reached: the conditional upsert collided with the existing doc
+    throw e
+  })
+  if (!doc) throw httpError(429, `Guest limit reached (${limit} try-ons per day). Ask the shop to sign in for more.`, 'GUEST_LIMIT')
+  return { used: doc.count, limit }
+}
+export async function refundGuestQuota(guest) {
+  const day = new Date().toISOString().slice(0, 10)
+  await GuestUsage.updateOne({ key: `${day}:${guest}`, count: { $gt: 0 } }, { $inc: { count: -1 } })
+}
+export async function guestUsage(guest) {
+  const day = new Date().toISOString().slice(0, 10)
+  return (await GuestUsage.findOne({ key: `${day}:${guest}` }).lean())?.count || 0
+}

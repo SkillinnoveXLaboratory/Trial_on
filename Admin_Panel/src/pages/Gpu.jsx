@@ -1,0 +1,379 @@
+import { useEffect, useState } from "react";
+import { api } from "../lib/api";
+import { useAction, useApi } from "../lib/hooks";
+import { ago, duration, num, usd } from "../lib/format";
+import { Badge, Card, ConfirmDialog, EmptyState, ErrorState, Field, MiniStat, Modal, Notice, PageHeader, Spinner, Table, Toggle, useToast } from "../components/ui";
+
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const POWER = [
+  ["auto", "Auto", "fa-wand-magic-sparkles", "Starts on the first live try-on, stops after the idle time. Inside the schedule it stays on."],
+  ["on", "Always on", "fa-power-off", "Keeps one GPU running now, even with no customers. Costs money every hour."],
+  ["off", "Off", "fa-moon", "Stops every GPU. Live try-on is unavailable; photo try-on still works."],
+];
+const STATE_TEXT = {
+  ready: "Ready", busy: "Busy", starting: "Starting", off: "Stopped", offline: "Offline", destroyed: "Destroyed",
+};
+
+function StatusHero({ data }) {
+  const s = data.status;
+  const tone = { ready: "text-emerald-400", busy: "text-blue-400", starting: "text-amber-400", off: "text-gray-400", switched_off: "text-rose-400", unavailable: "text-gray-500" }[s.state];
+  const label = { ready: "Live try-on ready", busy: "Making a video", starting: "GPU starting", off: "GPU sleeping", switched_off: "Switched off", unavailable: "Not set up" }[s.state] || s.state;
+  const running = data.servers.filter((x) => ["running", "loading"].includes(x.vastStatus) && x.intendedStatus !== "stopped");
+  const burn = running.reduce((sum, x) => sum + (x.pricePerHour || 0), 0);
+  return (
+    <div className="col-span-12 xl:col-span-7 card bg-[#1e1f29] border-[#1e1f29] text-white">
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <p className="text-[11px] font-bold uppercase tracking-wider text-[#98a6ad]">WearAct GPU pool</p>
+          <p className={`text-2xl font-bold mt-1 flex items-center gap-2 ${tone}`}>
+            <span className={`w-2.5 h-2.5 rounded-full bg-current ${s.state === "starting" ? "pulse-dot" : ""}`} />{label}
+          </p>
+          <p className="text-xs text-[#98a6ad] mt-1">
+            {s.state === "starting" ? `About ${duration(s.etaSeconds)} until ready · ` : ""}
+            {s.queue ? `${s.queue} live try-on${s.queue > 1 ? "s" : ""} waiting` : "No one waiting"}
+          </p>
+        </div>
+        <div className="w-14 h-14 rounded-xl bg-[#272936] flex items-center justify-center flex-shrink-0"><i className="fa-solid fa-microchip text-2xl text-[#c8f169]" /></div>
+      </div>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mt-6 pt-4 border-t border-[#2d303e]">
+        {[
+          ["Servers", num(data.servers.length)],
+          ["Running", num(running.length)],
+          ["Cost now", `${usd(burn, 2)}/h`],
+          ["Last check", ago(data.manager.lastTickAt)],
+        ].map(([k, v]) => (
+          <div key={k}><p className="text-[10px] uppercase tracking-wider font-bold text-[#50586c]">{k}</p><p className="text-sm font-bold mt-0.5">{v}</p></div>
+        ))}
+      </div>
+      {data.manager.lastError && <p className="text-[11px] text-rose-300 mt-3"><i className="fa-solid fa-triangle-exclamation" /> {data.manager.lastError}</p>}
+    </div>
+  );
+}
+
+function PowerCard({ gpu }) {
+  const toast = useToast();
+  const power = useAction((p) => api("/admin/gpu/power", { method: "POST", body: { power: p } }), {
+    invalidate: ["/admin/gpu/overview", "/gpu/status", "/admin/stats"],
+    onSuccess: (out) => toast(out.power === "off" ? "All GPUs are being stopped" : out.power === "on" ? "Starting a GPU now" : "Auto mode on"),
+    onError: (err) => toast(err.message, "error"),
+  });
+  const current = power.isPending ? power.variables : gpu.power;
+  return (
+    <div className="col-span-12 xl:col-span-5 card">
+      <div className="flex items-center justify-between mb-1">
+        <h2 className="card-title">Working hours switch</h2>
+        {power.isPending && <i className="fa-solid fa-circle-notch fa-spin text-gray-400" />}
+      </div>
+      <p className="text-xs text-gray-400 mb-4">The master switch for live try-on.</p>
+      <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="GPU power">
+        {POWER.map(([id, label, icon]) => (
+          <button
+            key={id} type="button" role="radio" aria-checked={current === id} disabled={power.isPending}
+            onClick={() => current !== id && power.mutate(id)}
+            className={`rounded-xl border px-3 py-3 text-left transition-colors ${current === id ? (id === "off" ? "border-rose-300 bg-rose-50" : id === "on" ? "border-emerald-300 bg-emerald-50" : "border-blue-300 bg-blue-50") : "border-gray-200 hover:bg-slate-50"}`}
+          >
+            <i className={`fa-solid ${icon} ${current === id ? (id === "off" ? "text-rose-500" : id === "on" ? "text-emerald-600" : "text-blue-600") : "text-gray-400"}`} />
+            <p className="text-xs font-bold text-gray-800 mt-1.5">{label}</p>
+          </button>
+        ))}
+      </div>
+      <p className="text-[11px] text-gray-500 mt-3 leading-relaxed">{POWER.find((p) => p[0] === current)?.[3]}</p>
+    </div>
+  );
+}
+
+function AutoCard({ gpu }) {
+  const toast = useToast();
+  const [f, setF] = useState(null);
+  // Reset the form only when the saved values change (the overview refetches every 10 s).
+  const sig = JSON.stringify({ autoStart: gpu.autoStart, idleMinutes: gpu.idleMinutes, schedule: gpu.schedule });
+  useEffect(() => {
+    const g = JSON.parse(sig);
+    setF({ autoStart: g.autoStart, idleMinutes: String(g.idleMinutes), schedule: { ...g.schedule, days: [...(g.schedule?.days || [])] } });
+  }, [sig]);
+  const save = useAction((body) => api("/admin/settings", { method: "PUT", body: { gpu: body } }), {
+    invalidate: ["/admin/gpu/overview", "/admin/settings"],
+    onSuccess: () => toast("GPU timing saved"),
+    onError: (err) => toast(err.message, "error"),
+  });
+  if (!f) return null;
+  const sch = f.schedule;
+  const setSch = (patch) => setF((x) => ({ ...x, schedule: { ...x.schedule, ...patch } }));
+  const idle = parseInt(f.idleMinutes, 10);
+  const dirty = f.autoStart !== gpu.autoStart || idle !== gpu.idleMinutes || JSON.stringify(sch) !== JSON.stringify({ ...gpu.schedule, days: [...(gpu.schedule?.days || [])] });
+  return (
+    <Card title="Auto start & stop" className="col-span-12 lg:col-span-6" actions={<button type="button" className="btn-primary" disabled={!dirty || !(idle >= 1 && idle <= 240) || save.isPending} onClick={() => save.mutate({ autoStart: f.autoStart, idleMinutes: idle, schedule: { enabled: sch.enabled, days: sch.days, start: sch.start, end: sch.end, timezone: sch.timezone } })}>{save.isPending && <i className="fa-solid fa-circle-notch fa-spin" />}Save</button>}>
+      <div className="space-y-4">
+        <div className="flex items-center justify-between gap-4">
+          <div><p className="text-xs font-bold text-gray-700">Start automatically on a request</p><p className="text-[11px] text-gray-400">A live try-on shows “Starting GPU server…” while it boots (about 3–4 min).</p></div>
+          <Toggle checked={f.autoStart} onChange={(v) => setF((x) => ({ ...x, autoStart: v }))} label="Auto start" />
+        </div>
+        <Field label="Stop after no requests for (minutes)" hint="5 minutes saves the most money. Each restart takes about 3–4 minutes.">
+          <input className="input w-32" type="number" min="1" max="240" value={f.idleMinutes} onChange={(e) => setF((x) => ({ ...x, idleMinutes: e.target.value }))} />
+        </Field>
+        <div className="border-t border-gray-100 pt-4">
+          <div className="flex items-center justify-between gap-4 mb-3">
+            <div><p className="text-xs font-bold text-gray-700">Shop hours schedule</p><p className="text-[11px] text-gray-400">In Auto mode, keep a GPU on during these hours so customers never wait.</p></div>
+            <Toggle checked={!!sch.enabled} onChange={(v) => setSch({ enabled: v })} label="Schedule" />
+          </div>
+          <div className={`space-y-3 ${sch.enabled ? "" : "opacity-50 pointer-events-none"}`}>
+            <div className="flex flex-wrap gap-1.5">
+              {DAYS.map((d, i) => {
+                const on = sch.days.includes(i);
+                return <button key={d} type="button" onClick={() => setSch({ days: on ? sch.days.filter((x) => x !== i) : [...sch.days, i].sort() })} className={`w-11 py-1.5 rounded-lg text-xs font-bold border ${on ? "bg-blue-600 border-blue-600 text-white" : "bg-white border-gray-200 text-gray-500"}`}>{d}</button>;
+              })}
+            </div>
+            <div className="grid grid-cols-3 gap-3">
+              <Field label="Opens"><input className="input" type="time" value={sch.start} onChange={(e) => setSch({ start: e.target.value })} /></Field>
+              <Field label="Closes"><input className="input" type="time" value={sch.end} onChange={(e) => setSch({ end: e.target.value })} /></Field>
+              <Field label="Time zone"><input className="input" value={sch.timezone} onChange={(e) => setSch({ timezone: e.target.value })} /></Field>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function RulesCard({ gpu }) {
+  const toast = useToast();
+  const [f, setF] = useState(null);
+  const sig = JSON.stringify([gpu.maxPricePerHour, gpu.minGpuRamGb, gpu.minCpuRamGb, gpu.minReliability, gpu.minCuda, gpu.diskGb, gpu.excludeCountries, gpu.image, gpu.onstartUrl, gpu.workerPort]);
+  useEffect(() => {
+    const [maxPricePerHour, minGpuRamGb, minCpuRamGb, minReliability, minCuda, diskGb, excludeCountries, image, onstartUrl, workerPort] = JSON.parse(sig);
+    const gpu = { maxPricePerHour, minGpuRamGb, minCpuRamGb, minReliability, minCuda, diskGb, excludeCountries, image, onstartUrl, workerPort };
+    setF({
+      maxPricePerHour: String(gpu.maxPricePerHour), minGpuRamGb: String(gpu.minGpuRamGb), minCpuRamGb: String(gpu.minCpuRamGb),
+      minReliability: String(gpu.minReliability), minCuda: String(gpu.minCuda), diskGb: String(gpu.diskGb),
+      excludeCountries: (gpu.excludeCountries || []).join(", "), image: gpu.image, onstartUrl: gpu.onstartUrl, workerPort: String(gpu.workerPort),
+    });
+  }, [sig]);
+  const save = useAction((body) => api("/admin/settings", { method: "PUT", body: { gpu: body } }), {
+    invalidate: ["/admin/gpu/overview", "/admin/settings"],
+    onSuccess: () => toast("Rental rules saved"),
+    onError: (err) => toast(err.message, "error"),
+  });
+  if (!f) return null;
+  const set = (k) => (e) => setF((x) => ({ ...x, [k]: e.target.value }));
+  const submit = () => save.mutate({
+    maxPricePerHour: Number(f.maxPricePerHour), minGpuRamGb: Number(f.minGpuRamGb), minCpuRamGb: Number(f.minCpuRamGb), minReliability: Number(f.minReliability),
+    minCuda: Number(f.minCuda), diskGb: Number(f.diskGb), excludeCountries: f.excludeCountries, image: f.image.trim(), onstartUrl: f.onstartUrl.trim(), workerPort: Number(f.workerPort),
+  });
+  return (
+    <Card title="WearAct rental rules" className="col-span-12 lg:col-span-6" actions={<button type="button" className="btn-primary" disabled={save.isPending} onClick={submit}>{save.isPending && <i className="fa-solid fa-circle-notch fa-spin" />}Save</button>}>
+      <p className="text-[11px] text-gray-400 -mt-2 mb-4">Only GPUs that meet every rule are listed. WearAct needs 24 GB+ VRAM and 64 GB+ system RAM (the T5 text model runs on the CPU).</p>
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+        <Field label="Max $ / hour"><input className="input" type="number" step="0.05" value={f.maxPricePerHour} onChange={set("maxPricePerHour")} /></Field>
+        <Field label="Min GPU memory (GB)"><input className="input" type="number" value={f.minGpuRamGb} onChange={set("minGpuRamGb")} /></Field>
+        <Field label="Min system RAM (GB)"><input className="input" type="number" value={f.minCpuRamGb} onChange={set("minCpuRamGb")} /></Field>
+        <Field label="Min reliability"><input className="input" type="number" step="0.01" value={f.minReliability} onChange={set("minReliability")} /></Field>
+        <Field label="Min CUDA"><input className="input" type="number" step="0.1" value={f.minCuda} onChange={set("minCuda")} /></Field>
+        <Field label="Disk (GB)"><input className="input" type="number" value={f.diskGb} onChange={set("diskGb")} /></Field>
+        <Field label="Skip countries" className="col-span-2 sm:col-span-3" hint="2-letter codes, comma separated"><input className="input" value={f.excludeCountries} onChange={set("excludeCountries")} /></Field>
+        <Field label="Docker image" className="col-span-2"><input className="input" value={f.image} onChange={set("image")} /></Field>
+        <Field label="Worker port"><input className="input" type="number" value={f.workerPort} onChange={set("workerPort")} /></Field>
+        <Field label="Start script URL (onstart.sh)" className="col-span-2 sm:col-span-3"><input className="input" value={f.onstartUrl} onChange={set("onstartUrl")} /></Field>
+      </div>
+    </Card>
+  );
+}
+
+function OffersCard({ canRent, onRented }) {
+  const toast = useToast();
+  const [search, setSearch] = useState(null);
+  const [maxPrice, setMaxPrice] = useState("");
+  const [gpuName, setGpuName] = useState("");
+  const [renting, setRenting] = useState(null);
+  const [label, setLabel] = useState("");
+  const offers = useApi(search ? "/admin/gpu/offers" : null, search || undefined, { enabled: !!search });
+  const rent = useAction((body) => api("/admin/gpu/rent", { method: "POST", body, timeout: 90000 }), {
+    invalidate: ["/admin/gpu/overview", "/gpu/status"],
+    onSuccess: (out) => { toast(`Rented ${out.server.gpuName}. It is installing WearAct now (about 25–50 min the first time).`); setRenting(null); onRented?.(); },
+    onError: (err) => toast(err.message, "error"),
+  });
+  const find = () => setSearch({ maxPrice: maxPrice || undefined, gpu: gpuName || undefined, t: Date.now() });
+  const rules = offers.data?.rules;
+  return (
+    <Card
+      title="Available GPUs that can run WearAct" className="col-span-12"
+      actions={<>
+        <input className="input w-32" placeholder="GPU name" value={gpuName} onChange={(e) => setGpuName(e.target.value)} />
+        <input className="input w-28" type="number" step="0.05" placeholder="Max $/h" value={maxPrice} onChange={(e) => setMaxPrice(e.target.value)} />
+        <button type="button" className="btn-primary" onClick={find} disabled={offers.isFetching}><i className={`fa-solid ${offers.isFetching ? "fa-circle-notch fa-spin" : "fa-magnifying-glass"}`} /> {search ? "Search again" : "Find GPUs"}</button>
+      </>}
+    >
+      {!search ? (
+        <EmptyState icon="fa-solid fa-server" title="Search the Vast.ai market" text="Lists on-demand GPUs that meet the WearAct rules, cheapest first. Prices change every minute." />
+      ) : offers.isPending ? <Spinner label="Asking Vast.ai…" /> : offers.isError ? <ErrorState error={offers.error} onRetry={() => offers.refetch()} /> : (
+        <>
+          {rules && <p className="text-[11px] text-gray-400 mb-3">Rules: {rules.minGpuRamGb}+ GB VRAM · {rules.minCpuRamGb}+ GB RAM · reliability ≥ {rules.minReliability} · CUDA ≥ {rules.minCuda} · up to {usd(rules.maxPricePerHour, 2)}/h · {rules.diskGb} GB disk{rules.excludeCountries?.length ? ` · skipping ${rules.excludeCountries.join(", ")}` : ""}</p>}
+          <Table
+            rows={offers.data.offers}
+            empty={<EmptyState icon="fa-solid fa-filter-circle-xmark" title="No GPU meets the rules right now" text="Try a higher max price, or relax the rental rules." />}
+            columns={[
+              { key: "gpu", label: "GPU", render: (o) => <div><p className="font-bold text-gray-800">{o.numGpus > 1 ? `${o.numGpus}× ` : ""}{o.gpuName}</p><p className="text-[11px] text-gray-400">{o.gpuRamGb} GB VRAM · {o.cpuRamGb} GB RAM</p></div> },
+              { key: "location", label: "Location", render: (o) => <span>{o.location || "—"}{o.datacenter && <Badge tone="indigo"> DC</Badge>}</span> },
+              { key: "reliability", label: "Reliability", render: (o) => `${(o.reliability * 100).toFixed(1)}%` },
+              { key: "cuda", label: "CUDA", render: (o) => o.cuda },
+              { key: "net", label: "Download", render: (o) => `${num(o.inetDownMbps)} Mbps` },
+              { key: "price", label: "Price", render: (o) => <b className="text-gray-800">{usd(o.pricePerHour)}/h</b> },
+              { key: "rent", label: "", className: "text-right", render: (o) => <button type="button" className="btn-success" disabled={!canRent} title={canRent ? "" : "Set VAST_API_KEY and WORKER_TOKEN first"} onClick={() => { setRenting(o); setLabel(""); }}><i className="fa-solid fa-plus" /> Rent</button> },
+            ]}
+          />
+        </>
+      )}
+      <Modal
+        open={!!renting} title="Rent this GPU?" onClose={() => setRenting(null)}
+        footer={<><button type="button" className="btn-light" onClick={() => setRenting(null)}>Cancel</button><button type="button" className="btn-success" disabled={rent.isPending} onClick={() => rent.mutate({ offerId: renting.id, label: label.trim() || undefined })}>{rent.isPending && <i className="fa-solid fa-circle-notch fa-spin" />}Rent for {usd(renting?.pricePerHour)}/h</button></>}
+      >
+        {renting && (
+          <div className="space-y-3 text-sm text-gray-600">
+            <p><b>{renting.gpuName}</b> in {renting.location || "an unknown location"} · {renting.gpuRamGb} GB VRAM · {renting.cpuRamGb} GB RAM.</p>
+            <Notice tone="amber">Vast.ai bills your account from now: about <b>{usd(renting.pricePerHour, 2)} per running hour</b>, plus a small storage fee while it is stopped. The first start downloads WearAct (about 25–50 min). Later starts take 3–4 min.</Notice>
+            <Field label="Name (optional)"><input className="input" value={label} onChange={(e) => setLabel(e.target.value)} maxLength={60} placeholder="e.g. main-gpu" /></Field>
+          </div>
+        )}
+      </Modal>
+    </Card>
+  );
+}
+
+export default function Gpu() {
+  const toast = useToast();
+  const query = useApi("/admin/gpu/overview", null, { refetchInterval: 10000 });
+  const [importing, setImporting] = useState(false);
+  const [imp, setImp] = useState({ vastId: "", label: "" });
+  const [destroy, setDestroy] = useState(null);
+  const [forceStop, setForceStop] = useState(null);
+  const inv = ["/admin/gpu/overview", "/gpu/status", "/admin/stats"];
+
+  const refresh = useAction(() => api("/admin/gpu/refresh", { method: "POST", timeout: 90000 }), { invalidate: inv, onSuccess: () => toast("Synced with Vast.ai"), onError: (err) => toast(err.message, "error") });
+  const start = useAction((s) => api(`/admin/gpu/servers/${s._id}/start`, { method: "POST" }), { invalidate: inv, onSuccess: (out) => toast(`Starting ${out.server.label}`), onError: (err) => toast(err.message, "error") });
+  const stop = useAction(({ s, force }) => api(`/admin/gpu/servers/${s._id}/stop`, { method: "POST", body: { force: !!force } }), {
+    invalidate: inv,
+    onSuccess: (out) => { toast(`Stopping ${out.server.label}`); setForceStop(null); },
+    onError: (err, vars) => (err.code === "GPU_BUSY" ? setForceStop(vars.s) : toast(err.message, "error")),
+  });
+  const update = useAction(({ s, body }) => api(`/admin/gpu/servers/${s._id}`, { method: "PUT", body }), { invalidate: inv, onError: (err) => toast(err.message, "error") });
+  const remove = useAction((s) => api(`/admin/gpu/servers/${s._id}`, { method: "DELETE", body: { confirm: s.vastId } }), {
+    invalidate: inv, onSuccess: () => { toast("Instance destroyed on Vast.ai"); setDestroy(null); }, onError: (err) => toast(err.message, "error"),
+  });
+  const doImport = useAction((body) => api("/admin/gpu/import", { method: "POST", body }), {
+    invalidate: inv, onSuccess: () => { toast("Instance added to the pool"); setImporting(false); setImp({ vastId: "", label: "" }); }, onError: (err) => toast(err.message, "error"),
+  });
+
+  const header = (
+    <PageHeader
+      title="GPU servers" crumbs={[{ label: "Infrastructure" }, { label: "GPU servers" }]}
+      actions={<>
+        <button type="button" className="btn-light" onClick={() => refresh.mutate()} disabled={refresh.isPending}><i className={`fa-solid fa-rotate ${refresh.isPending ? "fa-spin" : ""}`} /> Sync with Vast.ai</button>
+        <button type="button" className="btn-light" onClick={() => setImporting(true)}><i className="fa-solid fa-file-import" /> Import instance</button>
+      </>}
+    />
+  );
+  if (query.isPending) return <>{header}<Spinner /></>;
+  if (query.isError) return <>{header}<ErrorState error={query.error} onRetry={() => query.refetch()} /></>;
+  const d = query.data;
+  const canRent = d.configured && d.workerTokenSet;
+  const sorted = [...d.servers].sort((a, b) => a.priority - b.priority);
+  const move = (s, dir) => {
+    const i = sorted.findIndex((x) => x._id === s._id);
+    const other = sorted[i + dir];
+    if (!other) return;
+    update.mutate({ s, body: { priority: other.priority } });
+    update.mutate({ s: other, body: { priority: s.priority } });
+  };
+
+  return (
+    <>
+      {header}
+      <div className="space-y-4 mb-6">
+        {!d.configured && <Notice tone="rose" icon="fa-solid fa-key">VAST_API_KEY is not set on the server. Add it in Render → Environment. Never paste it in the app or on GitHub.</Notice>}
+        {!d.workerTokenSet && <Notice tone="amber" icon="fa-solid fa-shield-halved">WORKER_TOKEN is not set. Add a random 24+ character value on the server before renting a GPU. The server and the GPU worker use it to trust each other.</Notice>}
+      </div>
+      <div className="grid grid-cols-12 gap-6">
+        <StatusHero data={d} />
+        <PowerCard gpu={d.gpu} />
+
+        <Card title="Server pool" className="col-span-12" actions={<span className="text-[11px] text-gray-400">If the first enabled server fails or goes offline, the next one takes over.</span>}>
+          <Table
+            rows={sorted}
+            empty={<EmptyState icon="fa-solid fa-microchip" title="No GPU servers yet" text="Rent a GPU below, or import one you rented in the Vast.ai console." />}
+            columns={[
+              {
+                key: "order", label: "#", render: (s) => (
+                  <div className="flex flex-col items-center leading-none">
+                    <button type="button" className="text-gray-300 hover:text-blue-600 disabled:opacity-30" onClick={() => move(s, -1)} disabled={sorted[0]._id === s._id} aria-label="Move up"><i className="fa-solid fa-caret-up" /></button>
+                    <span className="text-[11px] font-bold text-gray-500">{s.priority}</span>
+                    <button type="button" className="text-gray-300 hover:text-blue-600 disabled:opacity-30" onClick={() => move(s, 1)} disabled={sorted[sorted.length - 1]._id === s._id} aria-label="Move down"><i className="fa-solid fa-caret-down" /></button>
+                  </div>
+                ),
+              },
+              { key: "label", label: "Server", render: (s) => <div><p className="font-bold text-gray-800">{s.label}</p><p className="text-[11px] text-gray-400">Vast #{s.vastId} · {s.location || "—"}</p></div> },
+              { key: "gpu", label: "GPU", render: (s) => <div><p className="font-semibold text-gray-700">{s.numGpus > 1 ? `${s.numGpus}× ` : ""}{s.gpuName || "—"}</p><p className="text-[11px] text-gray-400">{s.gpuRamGb ? `${s.gpuRamGb} GB` : ""}{s.cpuRamGb ? ` · ${s.cpuRamGb} GB RAM` : ""}</p></div> },
+              { key: "price", label: "Price", render: (s) => (s.pricePerHour ? `${usd(s.pricePerHour)}/h` : "—") },
+              {
+                key: "state", label: "Status", render: (s) => (
+                  <div>
+                    <Badge status={s.state}>{STATE_TEXT[s.state] || s.state}</Badge>
+                    <p className="text-[10px] text-gray-400 mt-1 max-w-[14rem] truncate" title={s.statusMsg}>Vast: {s.vastStatus || "—"}{s.busyJob ? " · job running" : ""}{s.failures ? ` · ${s.failures} failure${s.failures > 1 ? "s" : ""}` : ""}</p>
+                  </div>
+                ),
+              },
+              { key: "seen", label: "Last healthy", render: (s) => ago(s.lastHealthyAt) },
+              { key: "enabled", label: "In pool", render: (s) => <Toggle checked={s.enabled} label="Use this server" onChange={(v) => update.mutate({ s, body: { enabled: v } })} /> },
+              {
+                key: "power", label: "Power", render: (s) => {
+                  const on = s.intendedStatus === "running" && s.state !== "off";
+                  return (
+                    <div className="flex items-center gap-2">
+                      <Toggle size="lg" checked={on} label={on ? "Stop server" : "Start server"} disabled={start.isPending || stop.isPending} onChange={(v) => (v ? start.mutate(s) : stop.mutate({ s }))} />
+                      <span className="text-[11px] text-gray-400">{on ? "On" : "Off"}</span>
+                    </div>
+                  );
+                },
+              },
+              {
+                key: "more", label: "", className: "text-right", render: (s) => (
+                  <div className="flex justify-end gap-1">
+                    {s.failures > 0 && <button type="button" className="p-1.5 text-gray-400 hover:text-blue-600" title="Reset failures" onClick={() => update.mutate({ s, body: { resetFailures: true } })}><i className="fa-solid fa-heart-pulse text-xs" /></button>}
+                    <button type="button" className="p-1.5 text-gray-400 hover:text-rose-500" title="Destroy on Vast.ai" onClick={() => setDestroy(s)}><i className="fa-solid fa-trash text-xs" /></button>
+                  </div>
+                ),
+              },
+            ]}
+          />
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mt-5 pt-4 border-t border-gray-100">
+            <MiniStat label="Auto stop" value={`${d.gpu.idleMinutes} min idle`} icon="fa-solid fa-hourglass-half" tone="text-amber-500" />
+            <MiniStat label="Auto start" value={d.gpu.autoStart ? "On request" : "Manual"} icon="fa-solid fa-bolt" tone="text-blue-500" />
+            <MiniStat label="Schedule" value={d.gpu.schedule?.enabled ? `${d.gpu.schedule.start}–${d.gpu.schedule.end}` : "Off"} icon="fa-regular fa-calendar" tone="text-emerald-500" />
+            <MiniStat label="Busy now" value={num(d.manager.busy)} icon="fa-solid fa-spinner" tone="text-indigo-500" />
+          </div>
+        </Card>
+
+        <AutoCard gpu={d.gpu} />
+        <RulesCard gpu={d.gpu} />
+        <OffersCard canRent={canRent} />
+      </div>
+
+      <Modal
+        open={importing} title="Import a Vast.ai instance" onClose={() => setImporting(false)}
+        footer={<><button type="button" className="btn-light" onClick={() => setImporting(false)}>Cancel</button><button type="button" className="btn-primary" disabled={!/^\d+$/.test(imp.vastId) || doImport.isPending} onClick={() => doImport.mutate({ vastId: Number(imp.vastId), label: imp.label.trim() || undefined })}>{doImport.isPending && <i className="fa-solid fa-circle-notch fa-spin" />}Import</button></>}
+      >
+        <p className="text-xs text-gray-500 mb-4 leading-relaxed">For an instance you rented in the Vast.ai console. It must run the Drape worker (gpu_worker/onstart.sh) with the same WORKER_TOKEN and expose port {d.gpu.workerPort}.</p>
+        <Field label="Instance id"><input className="input" value={imp.vastId} onChange={(e) => setImp((x) => ({ ...x, vastId: e.target.value.replace(/\D/g, "") }))} placeholder="e.g. 66188907" /></Field>
+        <Field label="Name (optional)" className="mt-3"><input className="input" value={imp.label} onChange={(e) => setImp((x) => ({ ...x, label: e.target.value }))} maxLength={60} /></Field>
+      </Modal>
+      <ConfirmDialog
+        open={!!destroy} title="Destroy this GPU instance?" tone="danger" busy={remove.isPending} typeToConfirm={destroy?.vastId}
+        message={<>This deletes <b>{destroy?.label}</b> (Vast #{destroy?.vastId}) and its disk on Vast.ai. The downloaded WearAct model is lost, so a new GPU needs the 25–50 min install again. To save money but keep the model, switch it <b>off</b> instead.</>}
+        confirmLabel="Destroy" onConfirm={() => remove.mutate(destroy)} onClose={() => setDestroy(null)}
+      />
+      <ConfirmDialog
+        open={!!forceStop} title="Stop a busy GPU?" tone="danger" busy={stop.isPending}
+        message="This GPU is making a try-on video right now. Stopping it fails that try-on (the shop's credits are refunded)."
+        confirmLabel="Stop anyway" onConfirm={() => stop.mutate({ s: forceStop, force: true })} onClose={() => setForceStop(null)}
+      />
+    </>
+  );
+}

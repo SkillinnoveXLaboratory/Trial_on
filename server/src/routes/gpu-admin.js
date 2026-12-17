@@ -1,0 +1,176 @@
+import { Router } from 'express'
+import { config } from '../config.js'
+import { GpuServer, Settings } from '../models.js'
+import { requireAdmin } from '../auth.js'
+import { audit, clearSettingsCache, getSettings } from '../services.js'
+import { normaliseOffers, offerQuery, rentBody, vast, vastConfigured } from '../vast.js'
+import { busyJob, kick, managerInfo, publicStatus, serverState, startServer, stopServer, tick, touch } from '../gpu.js'
+import { assertId, httpError, intIn, str } from '../util.js'
+
+const r = Router()
+r.use(requireAdmin)
+
+const view = s => ({
+  _id: s._id,
+  vastId: s.vastId,
+  label: s.label,
+  gpuName: s.gpuName,
+  numGpus: s.numGpus,
+  gpuRamGb: s.gpuRamGb,
+  cpuRamGb: s.cpuRamGb,
+  location: s.location,
+  pricePerHour: s.pricePerHour,
+  enabled: s.enabled,
+  priority: s.priority,
+  vastStatus: s.lastStatus,
+  intendedStatus: s.intendedStatus,
+  statusMsg: s.statusMsg,
+  state: serverState(s),
+  healthy: s.healthy,
+  busyJob: busyJob(s._id),
+  publicIp: s.publicIp,
+  workerPort: s.workerPort,
+  lastHealthyAt: s.lastHealthyAt,
+  lastStartAt: s.lastStartAt,
+  lastStopAt: s.lastStopAt,
+  failures: s.failures,
+  createdAt: s.createdAt,
+})
+
+async function serverOr404(id) {
+  const s = await GpuServer.findById(assertId(id))
+  if (!s) throw httpError(404, 'GPU server not found')
+  return s
+}
+
+r.get('/overview', async (_req, res) => {
+  const [settings, servers, status] = await Promise.all([getSettings({ fresh: true }), GpuServer.find().sort({ priority: 1, createdAt: 1 }), publicStatus()])
+  res.json({
+    configured: vastConfigured(),
+    workerTokenSet: !!config.workerToken,
+    status,
+    manager: managerInfo(),
+    gpu: settings.gpu,
+    servers: servers.filter(s => s.lastStatus !== 'destroyed').map(view),
+    removed: servers.filter(s => s.lastStatus === 'destroyed').map(view),
+  })
+})
+
+// Live refresh from Vast now (instead of waiting for the next tick).
+r.post('/refresh', async (_req, res) => {
+  touch()
+  await tick()
+  const servers = await GpuServer.find().sort({ priority: 1, createdAt: 1 })
+  res.json({ servers: servers.filter(s => s.lastStatus !== 'destroyed').map(view), status: await publicStatus(), manager: managerInfo() })
+})
+
+// Only offers that can run WearAct, cheapest first.
+r.get('/offers', async (req, res) => {
+  const s = await getSettings({ fresh: true })
+  const g = { ...s.gpu }
+  if (req.query.maxPrice) g.maxPricePerHour = Math.min(20, Math.max(0.05, Number(req.query.maxPrice) || g.maxPricePerHour))
+  const raw = await vast().searchOffers(offerQuery(g))
+  let offers = normaliseOffers(raw, g)
+  const gpu = str(req.query.gpu, 40).toLowerCase()
+  if (gpu) offers = offers.filter(o => o.gpuName.toLowerCase().includes(gpu))
+  res.json({
+    offers: offers.slice(0, 60),
+    rules: { minGpuRamGb: g.minGpuRamGb, minCpuRamGb: g.minCpuRamGb, minReliability: g.minReliability, minCuda: g.minCuda, maxPricePerHour: g.maxPricePerHour, excludeCountries: g.excludeCountries, diskGb: g.diskGb },
+  })
+})
+
+r.post('/rent', async (req, res) => {
+  if (!config.workerToken || config.workerToken.length < 24) throw httpError(400, 'Set WORKER_TOKEN (24+ random characters) on the server before renting a GPU.')
+  const offerId = intIn(req.body?.offerId, 1, Number.MAX_SAFE_INTEGER, 'Offer id')
+  const s = await getSettings({ fresh: true })
+  const label = str(req.body?.label, 60) || `drape-gpu-${Date.now().toString(36)}`
+  // re-check the offer is still WearAct-capable before paying for it
+  const offers = normaliseOffers(await vast().searchOffers({ ...offerQuery(s.gpu), id: { eq: offerId } }), s.gpu)
+  const offer = offers.find(o => Number(o.id) === offerId)
+  if (!offer) throw httpError(409, 'This offer is no longer available or no longer meets the WearAct requirements. Refresh the list.')
+  const vastId = await vast().createInstance(offerId, rentBody(s.gpu, label))
+  const count = await GpuServer.countDocuments({ lastStatus: { $ne: 'destroyed' } })
+  const srv = await GpuServer.create({
+    vastId, label, gpuName: offer.gpuName, numGpus: offer.numGpus, gpuRamGb: offer.gpuRamGb, cpuRamGb: offer.cpuRamGb,
+    location: offer.location, pricePerHour: offer.pricePerHour, priority: count + 1, enabled: true,
+    intendedStatus: 'running', lastStatus: 'loading', lastStartAt: new Date(), createdBy: req.user._id,
+  })
+  await audit(req, 'gpu.rent', vastId, { offerId, gpu: offer.gpuName, price: offer.pricePerHour })
+  touch()
+  kick()
+  res.status(201).json({ server: view(srv) })
+})
+
+// Add an instance that was rented by hand in the Vast console.
+r.post('/import', async (req, res) => {
+  const vastId = intIn(req.body?.vastId, 1, Number.MAX_SAFE_INTEGER, 'Instance id')
+  if (await GpuServer.exists({ vastId, lastStatus: { $ne: 'destroyed' } })) throw httpError(409, 'This instance is already in the pool')
+  const list = await vast().listInstances()
+  const i = list.find(x => Number(x.id) === vastId)
+  if (!i) throw httpError(404, 'No instance with this id on your Vast account')
+  const count = await GpuServer.countDocuments({ lastStatus: { $ne: 'destroyed' } })
+  await GpuServer.deleteOne({ vastId, lastStatus: 'destroyed' })
+  const srv = await GpuServer.create({
+    vastId, label: str(req.body?.label, 60) || i.label || `vast-${vastId}`, gpuName: i.gpu_name || '', numGpus: i.num_gpus || 1,
+    gpuRamGb: i.gpu_ram ? Math.round(i.gpu_ram / 1024) : undefined, cpuRamGb: i.cpu_ram ? Math.round(i.cpu_ram / 1024) : undefined,
+    location: i.geolocation || '', pricePerHour: i.dph_total || 0, priority: count + 1,
+    lastStatus: i.actual_status || 'unknown', intendedStatus: i.intended_status || '', createdBy: req.user._id,
+  })
+  await audit(req, 'gpu.import', vastId)
+  res.status(201).json({ server: view(srv) })
+})
+
+r.put('/servers/:id', async (req, res) => {
+  const s = await serverOr404(req.params.id)
+  if (req.body?.label !== undefined) s.label = str(req.body.label, 60)
+  if (req.body?.enabled !== undefined) s.enabled = !!req.body.enabled
+  if (req.body?.priority !== undefined) s.priority = intIn(req.body.priority, 1, 100, 'Priority')
+  if (req.body?.resetFailures) s.failures = 0
+  await s.save()
+  await audit(req, 'gpu.update', s.vastId, req.body)
+  res.json({ server: view(s) })
+})
+
+r.post('/servers/:id/start', async (req, res) => {
+  const s = await serverOr404(req.params.id)
+  if (s.lastStatus === 'destroyed') throw httpError(400, 'This server was destroyed on Vast')
+  s.failures = 0
+  await s.save()
+  await startServer(s, `admin ${req.user.name}`)
+  touch()
+  await audit(req, 'gpu.start', s.vastId)
+  res.json({ server: view(s) })
+})
+
+r.post('/servers/:id/stop', async (req, res) => {
+  const s = await serverOr404(req.params.id)
+  if (busyJob(s._id) && !req.body?.force) throw httpError(409, 'This GPU is making a try-on video right now. Stop anyway?', 'GPU_BUSY')
+  await stopServer(s, `admin ${req.user.name}`)
+  await audit(req, 'gpu.stop', s.vastId)
+  res.json({ server: view(s) })
+})
+
+r.delete('/servers/:id', async (req, res) => {
+  const s = await serverOr404(req.params.id)
+  if (req.body?.confirm !== s.vastId && Number(req.query.confirm) !== s.vastId) throw httpError(400, 'Confirm by sending the instance id')
+  if (s.lastStatus !== 'destroyed') {
+    try { await vast().destroy(s.vastId) } catch (e) { if (e.status !== 404) throw e }
+  }
+  await GpuServer.deleteOne({ _id: s._id })
+  await audit(req, 'gpu.destroy', s.vastId)
+  res.json({ ok: true })
+})
+
+// Master switch for working hours: auto (on demand), on (keep one GPU running), off (stop all, no live try-on).
+r.post('/power', async (req, res) => {
+  const power = req.body?.power
+  if (!['auto', 'on', 'off'].includes(power)) throw httpError(400, 'Power must be auto, on or off')
+  await Settings.updateOne({ _id: 'global' }, { $set: { 'gpu.power': power } }, { upsert: true })
+  clearSettingsCache()
+  touch()
+  await audit(req, 'gpu.power', power)
+  await tick() // apply now: start the primary or stop everything
+  res.json({ power, status: await publicStatus() })
+})
+
+export default r

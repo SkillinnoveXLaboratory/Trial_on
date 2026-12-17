@@ -1,0 +1,67 @@
+{
+  "expo": {
+    "name": "Drape Try-On",
+    "slug": "drape-trial-on",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "drape",
+    "userInterfaceStyle": "light",
+    "backgroundColor": "#FFFFFF",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "in.skillinnovex.drape"
+    },
+    "android": {
+      "package": "in.skillinnovex.drape",
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "output": "single"
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#0b0b0f",
+          "imageWidth": 120
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Drape uses the camera to take your photo or a short clip so you can see outfits on you.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Drape needs your photos to pick a picture of you or of a garment.",
+          "cameraPermission": "Drape uses the camera to take a photo of a garment."
+        }
+      ],
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Drape saves your try-on looks to your gallery.",
+          "savePhotosPermission": "Drape saves your try-on looks to your gallery.",
+          "granularPermissions": ["photo", "video"]
+        }
+      ],
+      "expo-secure-store",
+      "expo-sharing",
+      "expo-video",
+      "expo-font",
+      "expo-image",
+      "expo-status-bar"
+    ],
+    "extra": {
+      "apiBaseUrl": "https://trial-on.onrender.com"
+    },
+    "experiments": {
+      "typedRoutes": false
+    }
+  }
+}

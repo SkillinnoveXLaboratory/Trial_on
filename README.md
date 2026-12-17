@@ -1,47 +1,40 @@
-# Drape – AI Virtual Try-On (Android prototype)
+# Drape: AI Virtual Try-On
+
+Shops show customers their own garments on them: **photo try-on** in seconds (Seedream via Kie.ai, with Google
+Gemini as fallback) and **live video try-on** (WearAct on rented Vast.ai GPUs that switch on and off automatically).
 
 ```
-Prototype/   React + Vite web app styled as an Android phone   → deploy on Vercel
-server/      server.js (Express): Seedream via Kie.ai or Google Gemini → deploy on Render
+Trial_On_App/   Expo (React Native) app: open with Expo Go. Guest mode + organisation accounts
+Admin_Panel/    Vite + React + Tailwind admin: users, credits, products, jobs, GPU servers, settings
+server/         Express + MongoDB API (Render): auth, org-scoped catalogue, credits, try-on, GPU manager
+gpu_worker/     FastAPI worker that runs WearAct on a Vast.ai GPU (installed by onstart.sh)
+Prototype/      The original web prototype (PWA), kept for reference
 ```
 
-## Demo flow
-Splash → Login (demo: `demo@drape.app` / `demo1234`, or Google/Apple demo buttons) → pick a garment →
-consent → front camera **auto-scan** (outline, pose lock, 3-2-1 auto capture; manual shutter, gallery and flip
-also work) → review → AI generation → before/after slider → save / share / retake. Looks are saved on the phone.
-Fallbacks: "Use demo model photo" (no camera), "Offline preview" (server down), and a **Google Flow handoff**
-screen (copy the prompt, download both images, open Flow, import the result). This matches the manual flow in the quote.
+- **How to deploy and run everything:** [DEPLOY.md](DEPLOY.md)
+- **Every function and the build checklist:** [SKILLS.md](SKILLS.md)
 
-## 1. Server on Render
-1. Push `server/` to a GitHub repo (or set it as the root directory of a monorepo).
-2. Render → New → Web Service (or Blueprint with `render.yaml`). Build `npm install`, start `npm start`, Node 20+.
-3. Environment variables (see `.env.example`):
-   - `PROVIDER`: `kie` (ByteDance Seedream 4.0 Edit, about $0.025/image) or `gemini` (Google, about $0.034/image)
-   - `KIE_API_KEY`: from https://kie.ai/api-key (needed for `kie`)
-   - `GEMINI_API_KEY`: from https://aistudio.google.com/apikey (needed for `gemini`). If both keys are set,
-     the other provider is tried automatically when the main one fails (`FALLBACK=off` disables this).
-   - `GEMINI_MODEL`: default `gemini-3.1-flash-lite-image`
-   - `ALLOWED_ORIGINS`: your Vercel URL, e.g. `https://drape-tryon.vercel.app`
-   - `RATE_LIMIT_PER_HOUR`, `DAILY_LIMIT`, `MAX_IMAGE_MB` (optional)
-4. Check `https://<service>.onrender.com/health` → `"configured": true`.
+## Quick start (local)
 
-Local: `cd server && cp .env.example .env && npm install && npm run dev` (port 8080).
-
-## 2. App on Vercel
-1. `cd Prototype && npm install && npm run build` (local: `npm run dev`).
-2. Vercel → import `Prototype/` → set env `VITE_API_URL=https://<service>.onrender.com` → deploy.
-3. Open the Vercel URL on an Android phone in Chrome → ⋮ → **Add to Home screen**. It opens full screen like an app.
-   The camera needs HTTPS. Vercel provides it.
-
-## API
-`POST /api/tryon`
-```json
-{ "personImage": "data:image/jpeg;base64,...", "garmentImage": "data:image/jpeg;base64,...",
-  "garment": { "id": "rust-bomber", "name": "Rust Bomber Jacket", "type": "bomber jacket", "full": false } }
 ```
-→ `{ "image": "data:image/png;base64,...", "provider": "kie", "model": "seedream-v4-edit (Kie.ai)", "ms": 14000 }`
+cd server && cp .env.example .env    # set MONGODB_URI and JWT_SECRET
+npm install && npm run dev            # API on :8080
+npm run create-admin -- --email you@example.com --name "Your Name"
 
-`GET /health` → `{ ok, configured, provider, model, fallback, usedToday, dailyLimit }`
+cd ../Admin_Panel && npm install && npm run dev     # http://localhost:5175
+cd ../Trial_On_App && npm install && npx expo start # scan the QR code with Expo Go
+```
 
-The server never writes images to disk. With Kie.ai, input photos go to Kie.ai's temporary file store
-(deleted after 24 hours) because their API only accepts image URLs.
+## Roles
+
+| Role | Where | Can do |
+|---|---|---|
+| Guest | App | Public demo catalogue, photo try-on (daily limit per phone) |
+| Organisation | App | Own garments only (add from camera or gallery), photo and live try-on, credits and requests |
+| Admin / Super admin | Admin panel | Users (create, edit, suspend, delete, credits), credit requests, products, jobs, GPU pool, settings, audit |
+
+## Privacy
+
+The server never writes customer photos to disk. Photo try-on images pass through to the AI provider (Kie.ai keeps
+uploads for at most 24 hours). Live clips and result videos are stored in MongoDB with a 24-hour expiry. Saved
+looks stay on the phone.
