@@ -13,6 +13,7 @@ const userSchema = new Schema({
   phone: { type: String, trim: true, maxlength: 20, default: '' },
   status: { type: String, enum: ['active', 'suspended'], default: 'active', index: true },
   credits: { type: Number, default: 0, min: 0 },
+  unlimitedCredits: { type: Boolean, default: false }, // set by an admin: try-ons are never charged
   tokenVersion: { type: Number, default: 0 },
   lastLoginAt: Date,
 }, { timestamps: true })
@@ -135,7 +136,6 @@ export const GpuServer = model('GpuServer', gpuServerSchema)
 /* ---------- settings (single document) ---------- */
 const settingsSchema = new Schema({
   _id: { type: String, default: 'global' },
-  creditCostPhoto: { type: Number, default: 1, min: 0 },
   creditCostVideo: { type: Number, default: 5, min: 0 },
   welcomeCredits: { type: Number, default: 10, min: 0 },
   guestDailyLimit: { type: Number, default: 5, min: 0 },

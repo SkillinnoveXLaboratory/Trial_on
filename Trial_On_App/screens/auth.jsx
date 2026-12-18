@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Animated, Easing, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, View } from 'react-native'
-import { ArrowLeft, Building2, Check, Lock, Mail, Phone, ScanFace, Shirt, Sparkles, User } from 'lucide-react-native'
+import { ArrowLeft, Building2, Check, Lock, Mail, Phone, Shirt, Sparkles, User, Video } from 'lucide-react-native'
 import { request } from '../lib/api'
 import { colors } from '../lib/theme'
 import { Btn, Field, IconBtn, Sheet, T } from '../components/ui'
@@ -36,10 +36,10 @@ export function Welcome({ onGuest, onLogin, onSignup }) {
       <View style={st.welcomeLogo}><Shirt size={30} color="#fff" /><View style={[st.logoDot, { top: 8, right: 8 }]} /></View>
       <T w={800} size={30} style={{ textAlign: 'center', letterSpacing: -0.6, marginTop: 22 }}>See any outfit{'\n'}on you, instantly</T>
       <T size={13.5} color={colors.muted} style={{ textAlign: 'center', marginTop: 10, lineHeight: 20, marginHorizontal: 10 }}>
-        Take a selfie or a short clip and our AI dresses you in the look.
+        Record a 5-second clip and watch yourself wearing the look.
       </T>
       <View style={st.features}>
-        {[[ScanFace, 'Front camera auto-scan'], [Sparkles, 'Photo try-on in seconds'], [Shirt, 'Your shop’s own garments']].map(([Icon, label]) => (
+        {[[Video, 'Live video try-on'], [Sparkles, 'The outfit moves with you'], [Shirt, 'Your shop’s own garments']].map(([Icon, label]) => (
           <View key={label} style={st.feature}><Icon size={17} color={colors.limeText} /><T w={600} size={13}>{label}</T></View>
         ))}
       </View>

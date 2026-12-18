@@ -20,7 +20,7 @@ const GPU_TEXT = {
   starting: ['Starting GPU server…', 'amber'],
   off: ['GPU server is off, it starts when you record', 'amber'],
   switched_off: ['Live try-on is switched off right now', 'red'],
-  unavailable: ['Live try-on is not set up yet', 'red'],
+  unavailable: ['Live try-on is not available right now', 'red'],
 }
 
 export function GpuBanner({ gpu, dark }) {
@@ -37,7 +37,7 @@ export function GpuBanner({ gpu, dark }) {
 }
 
 /* ---------------- record a short clip ---------------- */
-export function LiveCamera({ garment, token, back, notify, onJob, costs, goPhoto }) {
+export function LiveCamera({ garment, token, isOrg, unlimited, back, notify, onJob, onError, costs }) {
   const insets = useSafeAreaInsets()
   const [perm, requestPerm] = useCameraPermissions()
   const cam = useRef(null)
@@ -65,12 +65,17 @@ export function LiveCamera({ garment, token, back, notify, onJob, costs, goPhoto
       form.append('productId', garment._id)
       form.append('video', { uri, name: 'clip.mp4', type: 'video/mp4' })
       const out = await request('/api/tryon/video', { method: 'POST', token, form, timeout: 180000 })
+      if (out.guest) {
+        const left = Math.max(0, out.guest.limit - out.guest.used)
+        notify(`${left} of ${out.guest.limit} free try-ons left today`)
+      }
       onJob(out)
     } catch (e) {
       setPhase('idle')
       notify(e.message)
+      onError?.(e)
     }
-  }, [garment, token, onJob, notify])
+  }, [garment, token, onJob, notify, onError])
 
   const record = useCallback(async () => {
     if (!cam.current) return
@@ -143,10 +148,12 @@ export function LiveCamera({ garment, token, back, notify, onJob, costs, goPhoto
           {phase === 'recording' ? (
             <View style={st.meter}><Animated.View style={[st.meterFill, { width: progress.interpolate({ inputRange: [0, 1], outputRange: ['0%', '100%'] }) }]} /></View>
           ) : null}
-          {costs ? <T size={10.5} color="rgba(255,255,255,0.5)" style={{ marginTop: 6 }}>Uses {costs.video} credits · refunded if it fails</T> : null}
+          <T size={10.5} color="rgba(255,255,255,0.5)" style={{ marginTop: 6 }}>
+            {!isOrg ? 'Free guest try-on · given back if it fails' : unlimited ? 'Unlimited plan · no credits used' : costs ? `Uses ${costs.video} credits · refunded if it fails` : 'Uses credits · refunded if it fails'}
+          </T>
         </View>
         {blocked ? (
-          <Btn title="Use photo try-on instead" kind="light" icon={Camera} onPress={goPhoto} />
+          <Btn title="Back" kind="light" onPress={back} />
         ) : (
           <View style={{ alignItems: 'center' }}>
             <Pressable
@@ -172,7 +179,7 @@ const STEPS = [
   ['done', 'Ready'],
 ]
 
-export function LiveJob({ job: initial, token, back, reset, notify, saveLook, onBalance, again, onFinished }) {
+export function LiveJob({ job: initial, token, isOrg, back, reset, notify, saveLook, onBalance, again, onFinished }) {
   const [job, setJob] = useState(initial.job)
   const [gpu, setGpu] = useState(initial.gpu)
   const [position, setPosition] = useState(0)
@@ -203,13 +210,13 @@ export function LiveJob({ job: initial, token, back, reset, notify, saveLook, on
       saved.current = true
       onFinished?.()
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {})
-      saveLook({ id: String(job._id), kind: 'video', videoUrl: absUrl(job.resultUrl), garment: initial.garment, at: Date.now() })
+      saveLook({ id: String(job._id), videoUrl: absUrl(job.resultUrl), garment: initial.garment, at: Date.now() })
     }
     if (job.status === 'failed' && !saved.current) {
       saved.current = true
       onFinished?.()
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {})
-      request('/api/credits', { token }).then(c => onBalance(c.balance)).catch(() => {})
+      if (token) request('/api/credits', { token }).then(c => onBalance(c.balance)).catch(() => {})
     }
   }, [job.status, job.resultUrl, job._id, initial.garment, saveLook, onBalance, token, onFinished])
 
@@ -238,7 +245,7 @@ export function LiveJob({ job: initial, token, back, reset, notify, saveLook, on
             <CircleAlert size={22} color={colors.red} />
             <View style={{ flex: 1 }}>
               <T w={800} size={15}>Couldn’t make the video</T>
-              <T size={12.5} color={colors.muted} style={{ marginTop: 4, lineHeight: 18 }}>{job.error || 'Something went wrong.'}{job.refunded ? ' Your credits were refunded.' : ''}</T>
+              <T size={12.5} color={colors.muted} style={{ marginTop: 4, lineHeight: 18 }}>{job.error || 'Something went wrong.'}{job.refunded ? (isOrg ? ' Your credits were refunded.' : ' Your free try-on was given back.') : ''}</T>
             </View>
           </View>
         ) : (
@@ -279,7 +286,7 @@ export function VideoResult({ url, garment, reset, again, notify, onBack }) {
       <View style={{ paddingHorizontal: 18 }}>
         <View style={st.videoFrame}>
           <VideoView player={player} style={StyleSheet.absoluteFill} contentFit="cover" nativeControls={false} />
-          <View style={st.mode}><Sparkles size={12} color={colors.lime} /><T w={700} size={11} color={colors.lime}>Live try-on · WearAct</T></View>
+          <View style={st.mode}><Sparkles size={12} color={colors.lime} /><T w={700} size={11} color={colors.lime}>Live try-on</T></View>
         </View>
         <View style={st.itemCard}>
           <Image source={{ uri: garmentThumb(garment, 160) }} style={{ width: 54, height: 64, borderRadius: 14 }} />

@@ -4,3 +4,6 @@ dist/
 *.log
 api.txt
 *.key
+
+# local secret notes
+vast.txt

@@ -15,7 +15,6 @@ Trial_On/
 
 ```
  Phone (Expo Go) ──HTTPS──▶ server (Render) ──▶ MongoDB Atlas
-                               │  photo try-on ──▶ Kie.ai Seedream / Gemini
                                │  live try-on  ──▶ Vast.ai GPU (gpu_worker, WearAct)
                                └─ Vast.ai REST API (start / stop / rent / destroy)
  Admin Panel (web) ──HTTPS──▶ server /api/admin/*
@@ -25,7 +24,7 @@ Trial_On/
 
 | Role | Where | Can do |
 |---|---|---|
-| Guest | App, no account | Browse the public demo catalogue and run photo try-ons (limited per device per day). No credits are needed |
+| Guest | App, no account | Browse the public demo catalogue and run live video try-ons (limited per device per day). No credits are needed |
 | Organisation (`org`) | App | Own catalogue (add/edit/delete garments with photos), try-on with own garments, credit balance, request credits, history |
 | Admin (`admin`, `super_admin`) | Admin Panel | Everything: users, balances, credit requests, products, jobs, GPU servers, settings, audit log |
 
@@ -38,10 +37,10 @@ Trial_On/
 | `images` | data (Buffer), mime, size, owner, createdAt. Served at `/api/images/:id` with long cache |
 | `creditrequests` | org, amount, note, status (`pending`/`approved`/`rejected`), approvedAmount, adminNote, decidedBy, decidedAt |
 | `transactions` | org, delta (+/-), balanceAfter, kind (`topup`/`adjust`/`tryon_photo`/`tryon_video`/`refund`/`welcome`), ref, by, note |
-| `jobs` | org or guestId, kind (`photo`/`video`), product, status (`queued`/`starting_gpu`/`processing`/`done`/`failed`), cost, error, resultId, gpuInstance, timings |
+| `jobs` | org or guestId, kind (`video`; `photo` only on old records), product, status (`queued`/`starting_gpu`/`processing`/`done`/`failed`), cost, error, resultId, gpuInstance, timings |
 | `results` | job, data (Buffer), mime, expireAt (TTL 24 h) |
 | `gpuservers` | vastId, label, gpuName, pricePerHour, enabled (in pool), priority, lastKnownStatus, publicIp, workerPort, lastHealthyAt, createdBy |
-| `settings` | singleton: creditCostPhoto, creditCostVideo, welcomeCredits, guestDailyLimit, gpu: { autoStart, idleMinutes, schedule {enabled, days[], start, end, timezone}, maxPricePerHour, minGpuRamGb, minCpuRamGb, minReliability, excludeCountries[], diskGb, image, workerPort } |
+| `settings` | singleton: creditCostVideo, welcomeCredits, guestDailyLimit, gpu: { autoStart, idleMinutes, schedule {enabled, days[], start, end, timezone}, maxPricePerHour, minGpuRamGb, minCpuRamGb, minReliability, excludeCountries[], diskGb, image, workerPort } |
 | `auditlogs` | actor, action, target, details, ip, at |
 
 ## 4. Server functions (API)
@@ -69,8 +68,8 @@ Trial_On/
 - [x] Atomic debit (`findOneAndUpdate` with `credits >= cost`) + refund on failure, ledger row each time
 
 ### Try-on `/api/tryon`
-- [x] `POST /api/tryon/photo`: person + garment → AI image (Seedream → Gemini fallback). Org: debits credits. Guest: daily device limit
-- [x] `POST /api/tryon/video`: multipart short clip (≤ 15 MB, ≤ 8 s) + productId → creates job, debits credits, wakes GPU
+- [x] Photo try-on removed (2026-12-18): live video is the only try-on, for guests and organisations
+- [x] `POST /api/tryon/video`: multipart short clip + productId → creates job, wakes GPU. Org: debits credits. Guest: daily device limit, given back on failure
 - [x] `GET /api/jobs/:id`: job status (`queued`/`starting_gpu`/`processing`/`done`/`failed`) + ETA + GPU state for loading screen
 - [x] `GET /api/jobs/:id/result`: result video/image (owner only, token or job secret)
 - [x] `GET /api/gpu/status`: public-safe GPU state (`off`/`starting`/`ready`/`busy`) so the app shows "Starting server…"
@@ -82,7 +81,8 @@ Trial_On/
 - [x] `POST /users`: create org or admin
 - [x] `PUT /users/:id`: edit profile, role, status (suspend → sessions ended), reset password
 - [x] `DELETE /users/:id`: delete user + their products/images/requests (cannot delete self / last super admin)
-- [x] `POST /users/:id/credits`: add / deduct credits with note (ledger)
+- [x] `POST /users/:id/credits`: add / deduct credits, or `{set: N}` for an exact balance, with note (ledger)
+- [x] `PUT /users/:id {unlimitedCredits}`: unlimited plan, try-ons never charged or refused
 - [x] `GET /credit-requests` + `POST /credit-requests/:id/approve` (amount editable) + `/reject`
 - [x] `GET /transactions`: ledger with filters
 - [x] `GET /products`: all orgs' products; `PUT /products/:id` (hide/show/edit); `DELETE /products/:id`; public demo catalogue CRUD
@@ -92,7 +92,7 @@ Trial_On/
 - [x] `GET /todo`: counts for header bell / sidebar badges
 
 ### GPU manager `/api/admin/gpu` (Vast.ai)
-- [x] `GET /offers`: live Vast offers **filtered to machines that can run WearAct** (GPU ≥ 24 GB, RAM ≥ 64 GB, reliability ≥ 99%, verified, on-demand, CUDA ≥ 12.8, not excluded countries, disk ≥ 50 GB), sorted by price
+- [x] `GET /offers`: live Vast offers **filtered to machines that can run WearAct** (GPU ≥ 24 GB, RAM ≥ 64 GB, reliability ≥ 99%, verified, CUDA ≥ 12.8, not excluded countries, disk ≥ 50 GB), sorted by price. `?type=ondemand|reserved` (reserved shows the prepay-discount price), `?all=1` lists every GPU and marks the WearAct-ready ones; only those can be rented
 - [x] `POST /rent`: rent an offer with the WearAct worker image + onstart script, add to pool
 - [x] `GET /servers`: pool with live Vast status merged (running/stopped/loading/offline), price, GPU, health
 - [x] `POST /servers/:id/start`, `/stop`: manual toggle
@@ -118,7 +118,7 @@ Trial_On/
 ## 6. Mobile app (`Trial_On_App/`, Expo Go)
 Design is the same as the prototype (Plus Jakarta Sans, ink #0b0b0f, lime #c8f169, pill buttons, cards)
 - [x] Splash → Welcome: **Continue as guest** (direct) or **Organisation login / sign-up**
-- [x] Guest: public catalogue, photo try-on, limits shown
+- [x] Guest: public catalogue, live video try-on, free try-ons left shown
 - [x] Org: home shows only their garments; empty state links to "Add garment"
 - [x] Home: greeting, hero, search, category chips, grid with select / like, sticky "Try on" bar
 - [x] Consent screen (stored)
@@ -139,12 +139,12 @@ Design is the same as the prototype (Plus Jakarta Sans, ink #0b0b0f, lime #c8f16
 - [x] Transactions ledger
 - [x] Products: all garments, hide/show, delete; public demo catalogue add/edit
 - [x] Try-on jobs log
-- [x] GPU servers: pool table with live status, Start/Stop toggles, Working-hours master switch, auto-stop minutes, schedule, offers list (WearAct-capable only, price-sorted) with Rent, import existing, destroy
+- [x] GPU servers: pool table with live status, Start/Stop toggles, Working-hours master switch, auto-stop minutes, schedule, offers list (On-demand / Reserved, WearAct-ready only / All GPUs, price-sorted) with Rent, import existing, destroy
 - [x] Settings: credit costs, welcome credits, guest limit
 - [x] Audit log, My account (change password)
 
 ## 8. Production checklist
-- [x] Secrets only in env (`.env` git-ignored, Render env): `MONGODB_URI`, `JWT_SECRET`, `KIE_API_KEY`, `GEMINI_API_KEY`, `VAST_API_KEY`, `WORKER_TOKEN`
+- [x] Secrets only in env (`.env` git-ignored, Render env): `MONGODB_URI`, `JWT_SECRET`, `VAST_API_KEY`, `WORKER_TOKEN`
 - [x] Passwords bcrypt (cost 11), JWT 30 days with tokenVersion revocation
 - [x] Rate limits (login, register, try-on), body size limits, MIME + magic-byte checks
 - [x] Every org query scoped by `req.user._id`; admin routes role-checked
@@ -152,5 +152,5 @@ Design is the same as the prototype (Plus Jakarta Sans, ink #0b0b0f, lime #c8f16
 - [x] Automated API tests (in-memory MongoDB, Vast + AI mocked)
 - [x] `npm run create-admin` script for the first super admin
 - [x] Deploy docs: Render (server), Vercel (admin), Expo Go / EAS (app), Vast (worker)
-- [ ] Rotate the Kie.ai key that leaked earlier (owner action)
+- [ ] Revoke the Kie.ai key that leaked earlier; it is no longer used (owner action)
 - [ ] WearAct commercial licence (CC BY-NC-ND 4.0, non-commercial; owner action before paid use)

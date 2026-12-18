@@ -62,7 +62,7 @@ export function garmentThumb(p, w = 420) {
 export async function pingServer() {
   try {
     const h = await request('/health', { timeout: 60000 })
-    return { state: h.configured ? 'online' : 'unconfigured', model: h.model, gpu: h.gpu }
+    return { state: h.ok ? 'online' : 'offline', gpu: h.gpu }
   } catch {
     return { state: 'offline' }
   }

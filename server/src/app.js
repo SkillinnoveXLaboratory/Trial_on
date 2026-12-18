@@ -3,7 +3,6 @@ import cors from 'cors'
 import mongoose from 'mongoose'
 import { config } from './config.js'
 import { Image, Product } from './models.js'
-import { generatePhoto, providerChain, providerModel } from './providers.js'
 import { publicStatus } from './gpu.js'
 import authRoutes from './routes/auth.js'
 import productRoutes from './routes/products.js'
@@ -11,7 +10,7 @@ import creditRoutes from './routes/credits.js'
 import tryonRoutes from './routes/tryon.js'
 import adminRoutes from './routes/admin.js'
 import gpuAdminRoutes from './routes/gpu-admin.js'
-import { assertId, httpError, parseDataUrl, rateLimit } from './util.js'
+import { assertId, httpError } from './util.js'
 
 export function createApp() {
   const app = express()
@@ -37,22 +36,18 @@ export function createApp() {
     },
     maxAge: 600,
   }))
-  app.use(express.json({ limit: `${Math.ceil((config.maxImageBytes * 2 * 1.4) / 1048576) + 1}mb` }))
+  app.use(express.json({ limit: '1mb' }))
 
   /* ---------- health ---------- */
   app.get('/', (_req, res) => res.json({ name: 'drape-tryon-server', ok: true }))
   app.get('/health', async (_req, res) => {
     const db = mongoose.connection.readyState === 1
-    const chain = providerChain()
     let gpu = { state: 'unknown' }
     if (db) gpu = await publicStatus().catch(() => ({ state: 'unknown' }))
     res.status(db ? 200 : 503).json({
       ok: db,
       db,
-      configured: chain.length > 0,
-      provider: chain[0] || null,
-      model: chain[0] ? providerModel(chain[0]) : null,
-      fallback: chain.slice(1),
+      tryon: 'live-video',
       gpu: gpu.state,
     })
   })
@@ -73,16 +68,6 @@ export function createApp() {
   app.use('/api/credits', creditRoutes)
   app.use('/api/admin/gpu', gpuAdminRoutes)
   app.use('/api/admin', adminRoutes)
-
-  /* ---------- legacy endpoint used by the PWA prototype (guest, IP limited) ---------- */
-  const legacyLimit = rateLimit({ windowMs: 3600_000, max: config.legacyRatePerHour, message: 'Too many try-ons from this device. Please wait a while.' })
-  app.post('/api/tryon', legacyLimit, async (req, res) => {
-    const started = Date.now()
-    const person = parseDataUrl(req.body?.personImage, 'personImage', config.maxImageBytes)
-    const garment = parseDataUrl(req.body?.garmentImage, 'garmentImage', config.maxImageBytes)
-    const out = await generatePhoto(person, garment, req.body?.garment || {})
-    res.json({ ...out, ms: Date.now() - started })
-  })
 
   app.use('/api', tryonRoutes)
 

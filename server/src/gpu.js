@@ -241,7 +241,7 @@ async function runJob(job, srv) {
     if (networkError && (fresh?.attempts || 0) < 2) {
       await Job.updateOne({ _id: job._id }, { status: 'queued' }) // worker went away: retry on the next ready GPU
     } else {
-      await failJob(job, networkError ? 'The GPU server stopped responding. Your credits were refunded.' : e.message)
+      await failJob(job, networkError ? 'The GPU server stopped responding.' : e.message)
     }
   } finally {
     state.busy.delete(sid)
@@ -262,13 +262,13 @@ export async function tick() {
     let pending = await Job.find({ kind: 'video', status: { $in: ['queued', 'starting_gpu'] } }).sort({ createdAt: 1 })
 
     for (const job of pending) {
-      if (Date.now() - new Date(job.createdAt).getTime() > JOB_WAIT_MS) await failJob(job, 'No GPU server became ready in time. Your credits were refunded.')
+      if (Date.now() - new Date(job.createdAt).getTime() > JOB_WAIT_MS) await failJob(job, 'No GPU server became ready in time.')
     }
     pending = pending.filter(j => Date.now() - new Date(j.createdAt).getTime() <= JOB_WAIT_MS)
 
     const usable = servers.filter(s => s.enabled && s.lastStatus !== 'destroyed')
     if (!usable.length || !vastConfigured()) {
-      for (const job of pending) await failJob(job, 'Live try-on is not available right now. Your credits were refunded.')
+      for (const job of pending) await failJob(job, 'Live try-on is not available right now.')
       if (servers.length && vastConfigured() && Date.now() - state.lastRefresh > 60_000) await refresh(settings)
       return
     }
@@ -291,7 +291,7 @@ export async function tick() {
     for (const s of servers.filter(x => x.lastStatus === 'running')) await heartbeat(s, stopAfter)
 
     if (g.power === 'off') {
-      for (const job of pending) await failJob(job, 'Live try-on is switched off right now. Your credits were refunded.')
+      for (const job of pending) await failJob(job, 'Live try-on is switched off right now.')
       pending = []
     } else if (shouldStart) {
       await ensureOne(servers, forcedOn ? (g.power === 'on' ? 'switched on' : 'working hours') : 'customer request')
@@ -326,7 +326,7 @@ export async function recoverJobs() {
   const stuck = await Job.find({ kind: 'video', status: 'processing' })
   for (const job of stuck) {
     if ((job.attempts || 0) < 2) await Job.updateOne({ _id: job._id }, { status: 'queued' })
-    else await failJob(job, 'The server restarted during your try-on. Your credits were refunded.')
+    else await failJob(job, 'The server restarted during your try-on.')
   }
 }
 

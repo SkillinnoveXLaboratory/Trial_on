@@ -3,12 +3,10 @@ import crypto from 'node:crypto'
 import multer from 'multer'
 import { config } from '../config.js'
 import { Blob as BlobDoc, Job, Product } from '../models.js'
-import { guestId, optionalUser, requireOrg } from '../auth.js'
+import { guestId, optionalUser } from '../auth.js'
 import { addCredits, debitCredits, getSettings, guestUsage, refundGuestQuota, useGuestQuota } from '../services.js'
-import { loadGarmentImage, toProviderImage } from '../garments.js'
-import { generatePhoto } from '../providers.js'
 import { publicStatus, wake } from '../gpu.js'
-import { assertId, httpError, isId, parseDataUrl, rateLimit, sniffVideo } from '../util.js'
+import { assertId, httpError, isId, rateLimit, sniffVideo } from '../util.js'
 
 const r = Router()
 
@@ -53,37 +51,7 @@ function jobJson(job) {
   return out
 }
 
-/* ---------- photo try-on (guest or organisation) ---------- */
-r.post('/tryon/photo', optionalUser, perMinute, async (req, res) => {
-  if (req.user && req.user.role !== 'org') throw httpError(403, 'Admin accounts cannot run try-ons.')
-  const s = await getSettings()
-  if (!req.user && !s.guestEnabled) throw httpError(403, 'Guest try-on is turned off. Please sign in with your organisation.', 'GUEST_DISABLED')
-  const product = await productFor(req, req.body?.productId)
-  const person = parseDataUrl(req.body?.personImage, 'Your photo', config.maxImageBytes)
-  const guest = req.user ? '' : guestId(req)
-
-  const job = await Job.create({ org: req.user?._id || null, guestId: guest, kind: 'photo', product: product._id, productName: product.name, status: 'processing', cost: req.user ? s.creditCostPhoto : 0, startedAt: new Date() })
-  let charged = false
-  try {
-    let balance
-    if (req.user) { balance = (await debitCredits(req.user._id, s.creditCostPhoto, 'tryon_photo', String(job._id))).balance; charged = true }
-    else { await useGuestQuota(guest, s.guestDailyLimit); charged = true }
-    const garment = toProviderImage(await loadGarmentImage(product))
-    const out = await generatePhoto(person, garment, product)
-    await Job.updateOne({ _id: job._id }, { status: 'done', provider: out.provider, finishedAt: new Date(), ms: Date.now() - job.createdAt })
-    const guestInfo = req.user ? undefined : { used: await guestUsage(guest), limit: s.guestDailyLimit }
-    res.json({ image: out.image, model: out.model, provider: out.provider, jobId: job._id, balance, guest: guestInfo })
-  } catch (e) {
-    await Job.updateOne({ _id: job._id }, { status: 'failed', error: String(e.message).slice(0, 300), finishedAt: new Date(), refunded: charged })
-    if (charged) {
-      if (req.user) await addCredits(req.user._id, s.creditCostPhoto, 'refund', { ref: String(job._id), note: 'Try-on failed' }).catch(() => {})
-      else await refundGuestQuota(guest).catch(() => {})
-    }
-    throw e
-  }
-})
-
-/* ---------- live video try-on (organisation, GPU) ---------- */
+/* ---------- live video try-on (guest or organisation, GPU) ---------- */
 const videoUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: config.maxVideoBytes, files: 1, fields: 5 } }).single('video')
 const withVideo = (req, res, next) => videoUpload(req, res, err => {
   if (!err) return next()
@@ -91,28 +59,36 @@ const withVideo = (req, res, next) => videoUpload(req, res, err => {
   next(httpError(400, 'Could not read the recorded clip'))
 })
 
-r.post('/tryon/video', requireOrg, perMinute, withVideo, async (req, res) => {
+r.post('/tryon/video', optionalUser, perMinute, withVideo, async (req, res) => {
+  if (req.user && req.user.role !== 'org') throw httpError(403, 'Admin accounts cannot run try-ons.')
   const s = await getSettings()
-  if (s.gpu.power === 'off') throw httpError(503, 'Live try-on is switched off right now. Use photo try-on instead.', 'GPU_OFF')
+  if (!req.user && !s.guestEnabled) throw httpError(403, 'Guest try-on is turned off. Please sign in with your organisation.', 'GUEST_DISABLED')
+  if (s.gpu.power === 'off') throw httpError(503, 'Live try-on is switched off right now. Please try again during shop hours.', 'GPU_OFF')
   const status = await publicStatus()
-  if (status.state === 'unavailable') throw httpError(503, 'Live try-on is not set up yet. Use photo try-on instead.', 'GPU_UNAVAILABLE')
+  if (status.state === 'unavailable') throw httpError(503, 'Live try-on is not available right now. Please try again later.', 'GPU_UNAVAILABLE')
   const product = await productFor(req, req.body?.productId)
   if (!req.file) throw httpError(400, 'Please record a short clip first')
   const mime = sniffVideo(req.file.buffer)
   if (!mime) throw httpError(400, 'The clip must be an MP4, MOV or WebM video')
 
-  const job = new Job({ org: req.user._id, kind: 'video', product: product._id, productName: product.name, status: 'queued', cost: s.creditCostVideo })
-  const { balance } = await debitCredits(req.user._id, s.creditCostVideo, 'tryon_video', String(job._id))
+  const guest = req.user ? '' : guestId(req)
+  const cost = req.user && !req.user.unlimitedCredits ? s.creditCostVideo : 0 // unlimited accounts are never charged
+  const job = new Job({ org: req.user?._id || null, guestId: guest, kind: 'video', product: product._id, productName: product.name, status: 'queued', cost })
+  let balance
+  if (req.user) balance = (await debitCredits(req.user._id, cost, 'tryon_video', String(job._id))).balance
+  else await useGuestQuota(guest, s.guestDailyLimit)
   try {
     const input = await BlobDoc.create({ data: req.file.buffer, mime })
     job.input = input._id
     await job.save()
   } catch (e) {
-    await addCredits(req.user._id, s.creditCostVideo, 'refund', { ref: String(job._id), note: 'Upload failed' }).catch(() => {})
+    if (req.user) await addCredits(req.user._id, cost, 'refund', { ref: String(job._id), note: 'Upload failed' }).catch(() => {})
+    else await refundGuestQuota(guest).catch(() => {})
     throw e
   }
   wake()
-  res.status(202).json({ job: jobJson(job), balance, gpu: status })
+  const guestInfo = req.user ? undefined : { used: await guestUsage(guest), limit: s.guestDailyLimit }
+  res.status(202).json({ job: jobJson(job), balance, guest: guestInfo, gpu: status })
 })
 
 /* ---------- job status / result ---------- */
@@ -159,8 +135,9 @@ r.get('/gpu/status', async (_req, res) => {
 })
 
 // The app calls this when the live try-on screen opens, so the GPU warms up while the customer records.
-r.post('/gpu/wake', requireOrg, rateLimit({ windowMs: 60_000, max: 6, key: req => `w:${req.user._id}` }), async (_req, res) => {
+r.post('/gpu/wake', optionalUser, rateLimit({ windowMs: 60_000, max: 6, key: req => `w:${req.user ? req.user._id : guestId(req)}` }), async (req, res) => {
   const s = await getSettings()
+  if (!req.user && !s.guestEnabled) return res.json(await publicStatus())
   const status = await publicStatus()
   if (s.gpu.power !== 'off' && status.state !== 'unavailable') wake()
   res.json(status)

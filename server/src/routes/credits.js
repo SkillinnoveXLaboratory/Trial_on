@@ -15,7 +15,8 @@ r.get('/', async (req, res) => {
   ])
   res.json({
     balance: req.user.credits,
-    costs: { photo: s.creditCostPhoto, video: s.creditCostVideo },
+    unlimited: !!req.user.unlimitedCredits,
+    costs: { video: s.creditCostVideo },
     pendingRequests: pending,
     transactions,
   })

@@ -20,7 +20,7 @@ export const TX_LABEL = {
   topup: 'Credits added',
   adjust: 'Adjusted by admin',
   welcome: 'Welcome credits',
-  tryon_photo: 'Photo try-on',
+  tryon_photo: 'Photo try-on (old)',
   tryon_video: 'Live try-on',
   refund: 'Refund',
 }

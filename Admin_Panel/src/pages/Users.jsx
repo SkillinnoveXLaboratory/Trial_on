@@ -5,6 +5,7 @@ import { useAuth } from "../lib/auth";
 import { useAction, useApi } from "../lib/hooks";
 import { ago, num, ROLE_LABEL } from "../lib/format";
 import { Avatar, Badge, Card, ErrorState, Field, Modal, PageHeader, Pagination, SearchInput, Select, Spinner, Table, Tabs, useToast } from "../components/ui";
+import CreditsModal, { Balance } from "../components/CreditsModal";
 
 const PASSWORD_RULE = (p) => p.length >= 8 && /[a-z]/i.test(p) && /\d/.test(p);
 
@@ -80,6 +81,8 @@ export default function Users() {
     setParams(next, { replace: true });
   };
   const query = useApi("/admin/users", { role, status, q, page, limit: 20 }, { keepPrevious: true });
+  const [creditsFor, setCreditsFor] = useState(null);
+  const creditsUser = query.data?.users.find((x) => x._id === creditsFor);
 
   const columns = [
     {
@@ -94,7 +97,14 @@ export default function Users() {
       ),
     },
     { key: "role", label: "Role", render: (u) => <Badge tone={u.role === "org" ? "blue" : u.role === "super_admin" ? "dark" : "indigo"}>{ROLE_LABEL[u.role]}</Badge> },
-    { key: "credits", label: "Balance", render: (u) => (u.role === "org" ? <span className="font-bold text-gray-800">{num(u.credits)}</span> : <span className="text-gray-300">—</span>) },
+    {
+      key: "credits", label: "Balance", render: (u) => (u.role === "org" ? (
+        <div className="flex items-center gap-2">
+          <Balance user={u} />
+          <button type="button" className="w-7 h-7 rounded-md text-gray-400 hover:text-blue-600 hover:bg-blue-50" title="Edit credits" onClick={(e) => { e.stopPropagation(); setCreditsFor(u._id); }}><i className="fa-solid fa-pen text-[11px]" /></button>
+        </div>
+      ) : <span className="text-gray-300">—</span>),
+    },
     { key: "products", label: "Garments", render: (u) => (u.role === "org" ? num(u.products) : "—") },
     { key: "status", label: "Status", render: (u) => <Badge status={u.status} /> },
     { key: "lastLoginAt", label: "Last sign in", render: (u) => ago(u.lastLoginAt) },
@@ -118,6 +128,7 @@ export default function Users() {
         )}
       </Card>
       <UserFormModal open={adding} onClose={() => setAdding(false)} onSaved={(u) => navigate(`/users/${u._id}`)} />
+      {creditsUser && <CreditsModal open onClose={() => setCreditsFor(null)} user={creditsUser} />}
     </>
   );
 }

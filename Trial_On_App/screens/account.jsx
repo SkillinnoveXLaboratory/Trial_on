@@ -8,6 +8,8 @@ import { initials, shortDate } from '../lib/format'
 import { colors } from '../lib/theme'
 import { Btn, Empty, ErrorBox, Field, Group, Header, Pill, Row, Sheet, T, Toggle } from '../components/ui'
 
+const GPU_STATE = { ready: 'ready', busy: 'busy', starting: 'starting', off: 'sleeping (starts on demand)', switched_off: 'switched off', unavailable: 'not set up' }
+
 /* ---------------- looks (saved on this phone) ---------------- */
 export function Looks({ history, setHistory, openLook, go, navPad }) {
   const clear = () => Alert.alert('Delete all looks?', 'Saved looks are removed from this phone.', [
@@ -31,10 +33,10 @@ export function Looks({ history, setHistory, openLook, go, navPad }) {
                 <Image source={{ uri: garmentThumb(item.garment, 300) }} style={[StyleSheet.absoluteFill, { opacity: 0.45 }]} contentFit="cover" />
                 <View style={st.play}><Play size={20} color={colors.ink} fill={colors.ink} /></View>
               </View>
-            ) : <Image source={{ uri: item.image }} style={StyleSheet.absoluteFill} contentFit="cover" />}
+            ) : null}
             <View style={st.lookFoot}>
               <T w={700} size={12} color="#fff" numberOfLines={1}>{item.garment?.name}</T>
-              <T size={10.5} color="rgba(255,255,255,0.7)">{item.kind === 'video' ? 'Live · ' : ''}{shortDate(item.at)}</T>
+              <T size={10.5} color="rgba(255,255,255,0.7)">{shortDate(item.at)}</T>
             </View>
           </Pressable>
         )}
@@ -92,7 +94,7 @@ export function Profile({ session, setSession, isOrg, consent, setConsent, histo
 
         {isOrg ? (
           <Group title="Organisation">
-            <Row icon={Coins} title="Credits" sub={`${user?.credits ?? 0} available`} onPress={() => go('credits')} />
+            <Row icon={Coins} title="Credits" sub={user?.unlimitedCredits ? 'Unlimited' : `${user?.credits ?? 0} available`} onPress={() => go('credits')} />
             <Row icon={Shirt} title="My garments" onPress={() => go('garments')} />
             <Row icon={User} title="Account details" sub={user?.name} onPress={() => setEdit(true)} />
             <Row icon={KeyRound} title="Change password" onPress={() => setPw(true)} last />
@@ -100,7 +102,7 @@ export function Profile({ session, setSession, isOrg, consent, setConsent, histo
         ) : null}
 
         <Group title="Privacy">
-          <Row icon={ShieldCheck} title="Photo consent" sub={consent ? 'Given. You can withdraw it any time' : 'Asked before each first photo'} right={<Toggle value={!!consent} onChange={v => { setConsent(v); notify(v ? 'Consent saved' : 'Consent withdrawn') }} />} />
+          <Row icon={ShieldCheck} title="Video consent" sub={consent ? 'Given. You can withdraw it any time' : 'Asked before your first try-on'} right={<Toggle value={!!consent} onChange={v => { setConsent(v); notify(v ? 'Consent saved' : 'Consent withdrawn') }} />} />
           <Row icon={Trash2} title="Delete saved looks" sub={`${history.length} on this phone`} danger onPress={() => {
             if (!history.length) return notify('No saved looks')
             Alert.alert('Delete all looks?', 'They are removed from this phone.', [{ text: 'Cancel', style: 'cancel' }, { text: 'Delete', style: 'destructive', onPress: () => { setHistory([]); notify('Looks deleted') } }])
@@ -108,7 +110,7 @@ export function Profile({ session, setSession, isOrg, consent, setConsent, histo
         </Group>
 
         <Group title="App">
-          <Row icon={Server} title="Server" sub={server.model ? `Photo AI: ${server.model}` : undefined} right={<Pill tone={serverLabel[1]}>{serverLabel[0]}</Pill>} onPress={() => { setServer({ state: 'checking' }); pingServer().then(setServer) }} />
+          <Row icon={Server} title="Server" sub={server.gpu ? `Live try-on GPU: ${GPU_STATE[server.gpu] || server.gpu}` : undefined} right={<Pill tone={serverLabel[1]}>{serverLabel[0]}</Pill>} onPress={() => { setServer({ state: 'checking' }); pingServer().then(setServer) }} />
           <Row icon={History} title="Version" right={<T size={13} color={colors.muted}>{Constants.expoConfig?.version || '1.0.0'}</T>} last />
         </Group>
 

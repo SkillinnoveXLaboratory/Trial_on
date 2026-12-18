@@ -4,51 +4,9 @@ import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useAction, useApi } from "../lib/hooks";
 import { ago, dateTime, money, num, ROLE_LABEL, TX_LABEL } from "../lib/format";
-import { Avatar, Badge, Card, ConfirmDialog, DetailList, EmptyState, ErrorState, Field, Modal, PageHeader, Spinner, Table, Tabs, Thumb, useToast } from "../components/ui";
+import { Avatar, Badge, Card, ConfirmDialog, DetailList, EmptyState, ErrorState, PageHeader, Spinner, Table, Tabs, Thumb, useToast } from "../components/ui";
 import { UserFormModal } from "./Users";
-
-function CreditsModal({ open, onClose, user }) {
-  const toast = useToast();
-  const [mode, setMode] = useState("add");
-  const [amount, setAmount] = useState("");
-  const [note, setNote] = useState("");
-  const [error, setError] = useState("");
-  const close = () => { setAmount(""); setNote(""); setError(""); setMode("add"); onClose(); };
-  const n = Math.abs(parseInt(amount, 10) || 0);
-  const action = useAction((body) => api(`/admin/users/${user._id}/credits`, { method: "POST", body }), {
-    invalidate: [`/admin/users/${user._id}`, "/admin/users", "/admin/stats", "/admin/transactions"],
-    onSuccess: (out) => { toast(`Balance is now ${num(out.balance)} credits`); close(); },
-    onError: (err) => setError(err.message),
-  });
-  return (
-    <Modal
-      open={open} title="Update credits" onClose={close}
-      footer={<><button type="button" className="btn-light" onClick={close}>Cancel</button>
-        <button type="button" className={mode === "add" ? "btn-success" : "btn-danger"} disabled={!n || action.isPending} onClick={() => action.mutate({ amount: mode === "add" ? n : -n, note })}>
-          {action.isPending && <i className="fa-solid fa-circle-notch fa-spin" />}{mode === "add" ? `Add ${n || ""} credits` : `Deduct ${n || ""} credits`}
-        </button></>}
-    >
-      <div className="flex items-center justify-between bg-slate-50 rounded-lg px-4 py-3 mb-4">
-        <span className="text-xs text-gray-500">Current balance</span>
-        <span className="text-lg font-bold text-gray-800">{num(user.credits)}</span>
-      </div>
-      <div className="grid grid-cols-2 gap-2 mb-4">
-        {[["add", "Add credits", "fa-plus"], ["deduct", "Deduct credits", "fa-minus"]].map(([id, label, icon]) => (
-          <button key={id} type="button" onClick={() => setMode(id)} className={`btn py-2.5 border ${mode === id ? (id === "add" ? "bg-emerald-50 border-emerald-200 text-emerald-700" : "bg-rose-50 border-rose-200 text-rose-600") : "bg-white border-gray-200 text-gray-500"}`}>
-            <i className={`fa-solid ${icon}`} /> {label}
-          </button>
-        ))}
-      </div>
-      <div className="flex flex-wrap gap-2 mb-3">
-        {[25, 50, 100, 250, 500].map((v) => <button key={v} type="button" className="btn-light" onClick={() => setAmount(String(v))}>{v}</button>)}
-      </div>
-      <Field label="Credits"><input className="input" type="number" min="1" value={amount} onChange={(e) => setAmount(e.target.value)} /></Field>
-      <Field label="Note (shown in the shop's history)" className="mt-3"><input className="input" value={note} onChange={(e) => setNote(e.target.value)} maxLength={300} placeholder="e.g. Paid ₹2,000 by UPI" /></Field>
-      {mode === "deduct" && n > user.credits && <p className="text-xs text-rose-500 mt-2">The balance cannot go below zero.</p>}
-      {error && <p className="text-xs text-rose-500 mt-2">{error}</p>}
-    </Modal>
-  );
-}
+import CreditsModal from "../components/CreditsModal";
 
 export default function UserDetail() {
   const { id } = useParams();
@@ -86,7 +44,7 @@ export default function UserDetail() {
         actions={canManage && (
           <>
             <button type="button" className="btn-light" onClick={() => setModal("edit")}><i className="fa-solid fa-pen" /> Edit</button>
-            {isOrg && <button type="button" className="btn-success" onClick={() => setModal("credits")}><i className="fa-solid fa-coins" /> Credits</button>}
+            {isOrg && <button type="button" className="btn-success" onClick={() => setModal("credits")}><i className="fa-solid fa-coins" /> Edit credits</button>}
             {!self && <button type="button" className="btn-light" onClick={() => setModal("suspend")}><i className={`fa-solid ${suspended ? "fa-circle-check" : "fa-ban"}`} /> {suspended ? "Reactivate" : "Suspend"}</button>}
             {!self && <button type="button" className="btn-danger" onClick={() => setModal("delete")}><i className="fa-solid fa-trash" /> Delete</button>}
           </>
@@ -106,9 +64,10 @@ export default function UserDetail() {
               <div className="rounded-xl bg-[#1e1f29] text-white p-4 mb-4 flex items-center justify-between">
                 <div>
                   <p className="text-[11px] uppercase tracking-wider text-[#98a6ad] font-bold">Credit balance</p>
-                  <p className="text-3xl font-bold mt-1">{num(u.credits)}</p>
+                  <p className="text-3xl font-bold mt-1">{u.unlimitedCredits ? <span className="text-[#c8f169]"><i className="fa-solid fa-infinity" /> Unlimited</span> : num(u.credits)}</p>
+                  {u.unlimitedCredits && <p className="text-[11px] text-[#98a6ad] mt-1">Try-ons are free · saved balance {num(u.credits)}</p>}
                 </div>
-                <div className="w-11 h-11 rounded-full bg-[#c8f169] text-[#0b0b0f] flex items-center justify-center"><i className="fa-solid fa-coins" /></div>
+                <button type="button" title="Edit credits" onClick={() => canManage && setModal("credits")} className="w-11 h-11 rounded-full bg-[#c8f169] text-[#0b0b0f] flex items-center justify-center hover:brightness-95"><i className="fa-solid fa-pen" /></button>
               </div>
             )}
             <DetailList items={[
@@ -176,7 +135,6 @@ export default function UserDetail() {
                 empty={<EmptyState icon="fa-solid fa-wand-magic-sparkles" title="No try-ons yet" />}
                 columns={[
                   { key: "createdAt", label: "When", render: (j) => dateTime(j.createdAt) },
-                  { key: "kind", label: "Kind", render: (j) => <Badge tone={j.kind === "video" ? "amber" : "blue"}>{j.kind === "video" ? "Live" : "Photo"}</Badge> },
                   { key: "productName", label: "Garment" },
                   { key: "cost", label: "Credits", render: (j) => `${j.cost}${j.refunded ? " (refunded)" : ""}` },
                   { key: "status", label: "Status", render: (j) => <Badge status={j.status} /> },

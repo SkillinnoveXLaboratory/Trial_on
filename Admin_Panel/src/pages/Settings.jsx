@@ -5,7 +5,6 @@ import { useAction, useApi } from "../lib/hooks";
 import { Card, ErrorState, Field, PageHeader, Spinner, Toggle, useToast } from "../components/ui";
 
 const NUMBERS = [
-  ["creditCostPhoto", "Credits per photo try-on", "Charged to the shop for each AI photo. Refunded if it fails.", 0, 1000],
   ["creditCostVideo", "Credits per live try-on", "Charged for each live video (GPU). Refunded if it fails.", 0, 1000],
   ["welcomeCredits", "Welcome credits", "Given to a new shop when it signs up in the app.", 0, 100000],
   ["guestDailyLimit", "Guest try-ons per day", "Per phone, for people using the app without signing in.", 0, 1000],

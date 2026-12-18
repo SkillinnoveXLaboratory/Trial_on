@@ -213,6 +213,7 @@ export function Credits({ token, back, notify, onBalance, user }) {
   }
 
   const balance = data?.balance ?? user?.credits ?? 0
+  const unlimited = data ? !!data.unlimited : !!user?.unlimitedCredits
   return (
     <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <Header title="Credits" onBack={back} />
@@ -221,13 +222,13 @@ export function Credits({ token, back, notify, onBalance, user }) {
         <View style={st.balance}>
           <View style={st.coin}><Coins size={22} color={colors.ink} /></View>
           <View style={{ flex: 1 }}>
-            <T size={12} color="rgba(255,255,255,0.6)">Available credits</T>
-            <T w={800} size={32} color="#fff">{balance}</T>
+            <T size={12} color="rgba(255,255,255,0.6)">{unlimited ? 'Your plan' : 'Available credits'}</T>
+            <T w={800} size={32} color="#fff">{unlimited ? 'Unlimited' : balance}</T>
+            {unlimited ? <T size={11.5} color="rgba(255,255,255,0.6)">Try-ons are not charged</T> : null}
           </View>
         </View>
         {data ? (
           <View style={st.costs}>
-            <View style={st.cost}><T w={800} size={18}>{data.costs.photo}</T><T size={11} color={colors.muted}>per photo try-on</T></View>
             <View style={st.cost}><T w={800} size={18}>{data.costs.video}</T><T size={11} color={colors.muted}>per live try-on</T></View>
           </View>
         ) : null}

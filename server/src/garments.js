@@ -52,8 +52,3 @@ export async function loadGarmentImage(p) {
   }
   throw httpError(400, 'This garment has no image.')
 }
-
-export const toProviderImage = ({ buffer, mime }) => {
-  const data = buffer.toString('base64')
-  return { mimeType: mime, data, dataUrl: `data:${mime};base64,${data}` }
-}

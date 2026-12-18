@@ -3,7 +3,7 @@ import { config } from '../config.js'
 import { GpuServer, Settings } from '../models.js'
 import { requireAdmin } from '../auth.js'
 import { audit, clearSettingsCache, getSettings } from '../services.js'
-import { normaliseOffers, offerQuery, rentBody, vast, vastConfigured } from '../vast.js'
+import { normaliseOffers, OFFER_TYPES, offerQuery, rentBody, vast, vastConfigured } from '../vast.js'
 import { busyJob, kick, managerInfo, publicStatus, serverState, startServer, stopServer, tick, touch } from '../gpu.js'
 import { assertId, httpError, intIn, str } from '../util.js'
 
@@ -64,17 +64,21 @@ r.post('/refresh', async (_req, res) => {
   res.json({ servers: servers.filter(s => s.lastStatus !== 'destroyed').map(view), status: await publicStatus(), manager: managerInfo() })
 })
 
-// Only offers that can run WearAct, cheapest first.
+// Offers cheapest first. ?type=ondemand|reserved  ?all=1 shows every GPU (WearAct-capable ones are marked).
 r.get('/offers', async (req, res) => {
   const s = await getSettings({ fresh: true })
   const g = { ...s.gpu }
   if (req.query.maxPrice) g.maxPricePerHour = Math.min(20, Math.max(0.05, Number(req.query.maxPrice) || g.maxPricePerHour))
-  const raw = await vast().searchOffers(offerQuery(g))
-  let offers = normaliseOffers(raw, g)
+  const type = OFFER_TYPES.includes(req.query.type) ? req.query.type : 'ondemand'
+  const all = req.query.all === '1' || req.query.all === 'true'
+  const raw = await vast().searchOffers(offerQuery(g, { type, all }))
+  let offers = normaliseOffers(raw, g, { all, type })
   const gpu = str(req.query.gpu, 40).toLowerCase()
   if (gpu) offers = offers.filter(o => o.gpuName.toLowerCase().includes(gpu))
   res.json({
-    offers: offers.slice(0, 60),
+    type,
+    all,
+    offers: offers.slice(0, all ? 150 : 60),
     rules: { minGpuRamGb: g.minGpuRamGb, minCpuRamGb: g.minCpuRamGb, minReliability: g.minReliability, minCuda: g.minCuda, maxPricePerHour: g.maxPricePerHour, excludeCountries: g.excludeCountries, diskGb: g.diskGb },
   })
 })

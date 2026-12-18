@@ -1,7 +1,7 @@
 # Drape: AI Virtual Try-On
 
-Shops show customers their own garments on them: **photo try-on** in seconds (Seedream via Kie.ai, with Google
-Gemini as fallback) and **live video try-on** (WearAct on rented Vast.ai GPUs that switch on and off automatically).
+Shops show customers their own garments on them with **live video try-on**: the customer records a 5-second clip and
+WearAct, running on rented Vast.ai GPUs that switch on and off automatically, makes a video of them wearing the garment.
 
 ```
 Trial_On_App/   Expo (React Native) app: open with Expo Go. Guest mode + organisation accounts
@@ -29,12 +29,11 @@ cd ../Trial_On_App && npm install && npx expo start # scan the QR code with Expo
 
 | Role | Where | Can do |
 |---|---|---|
-| Guest | App | Public demo catalogue, photo try-on (daily limit per phone) |
-| Organisation | App | Own garments only (add from camera or gallery), photo and live try-on, credits and requests |
+| Guest | App | Public demo catalogue, live video try-on (free, daily limit per phone) |
+| Organisation | App | Own garments only (add from camera or gallery), live video try-on paid with credits, credit requests |
 | Admin / Super admin | Admin panel | Users (create, edit, suspend, delete, credits), credit requests, products, jobs, GPU pool, settings, audit |
 
 ## Privacy
 
-The server never writes customer photos to disk. Photo try-on images pass through to the AI provider (Kie.ai keeps
-uploads for at most 24 hours). Live clips and result videos are stored in MongoDB with a 24-hour expiry. Saved
-looks stay on the phone.
+The server never writes customer clips to disk. Live clips and result videos are stored in MongoDB with a 24-hour
+expiry and are only sent to the Drape GPU worker. Saved looks stay on the phone.

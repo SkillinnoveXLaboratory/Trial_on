@@ -1,10 +1,9 @@
-// End-to-end API tests: in-memory MongoDB, mocked AI (MOCK_AI=1), fake Vast.ai and fake GPU worker.
+// End-to-end API tests: in-memory MongoDB, fake Vast.ai and fake GPU worker.
 //   npm test
 import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 
 process.env.NODE_ENV = 'test'
-process.env.MOCK_AI = '1'
 process.env.JWT_SECRET = 'test-secret-test-secret-test-secret-123456'
 process.env.WORKER_TOKEN = 'worker-token-for-tests-1234567890'
 process.env.MONGOMS_VERSION ??= '7.0.24'
@@ -25,7 +24,6 @@ let server
 let base
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(200, 7)])
 const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypisom'), Buffer.alloc(3000, 1)])
-const PERSON = `data:image/png;base64,${PNG.toString('base64')}`
 
 async function api(method, path, { token, body, form, headers = {} } = {}) {
   const res = await fetch(base + path, {
@@ -156,65 +154,6 @@ describe('organisation catalogue is private', () => {
   })
 })
 
-describe('photo try-on and credits', () => {
-  test('org try-on debits credits, refuses when empty, cannot use another org garment', async () => {
-    const A = await register('try-a@shop.dev')
-    const B = await register('try-b@shop.dev')
-    const p = (await api('POST', '/api/products', { token: A.token, form: productForm({ name: 'Red Shirt', category: 'Shirts' }) })).data.product
-    const ok = await api('POST', '/api/tryon/photo', { token: A.token, body: { personImage: PERSON, productId: p._id } })
-    assert.equal(ok.status, 200, JSON.stringify(ok.data))
-    assert.match(ok.data.image, /^data:image\/png;base64,/)
-    assert.equal(ok.data.balance, 9)
-    assert.equal((await api('POST', '/api/tryon/photo', { token: B.token, body: { personImage: PERSON, productId: p._id } })).status, 404)
-
-    await User.updateOne({ _id: A.user._id }, { credits: 0 })
-    const empty = await api('POST', '/api/tryon/photo', { token: A.token, body: { personImage: PERSON, productId: p._id } })
-    assert.equal(empty.status, 402)
-    assert.equal(empty.data.code, 'INSUFFICIENT_CREDITS')
-  })
-
-  test('failed try-on refunds the credit', async () => {
-    const A = await register('refund@shop.dev')
-    const p = (await api('POST', '/api/products', { token: A.token, form: productForm({ name: 'Ghost Tee' }) })).data.product
-    await Image.deleteMany({ owner: A.user._id }) // garment image gone → generation fails after the debit
-    const r = await api('POST', '/api/tryon/photo', { token: A.token, body: { personImage: PERSON, productId: p._id } })
-    assert.equal(r.status, 404)
-    assert.equal((await User.findById(A.user._id)).credits, 10)
-    const kinds = (await Transaction.find({ org: A.user._id }).sort({ createdAt: 1 })).map(t => t.kind)
-    assert.deepEqual(kinds, ['welcome', 'tryon_photo', 'refund'])
-  })
-
-  test('rejects a non-image person photo', async () => {
-    const A = await register('badimg@shop.dev')
-    const p = (await api('POST', '/api/products', { token: A.token, form: productForm({ name: 'Tee' }) })).data.product
-    const r = await api('POST', '/api/tryon/photo', { token: A.token, body: { personImage: 'data:image/png;base64,' + Buffer.from('hello world, not a png').toString('base64'), productId: p._id } })
-    assert.equal(r.status, 400)
-  })
-
-  test('guest daily limit per device', async () => {
-    await setSettings({ guestDailyLimit: 2 })
-    const pub = (await api('GET', '/api/products/public')).data.products[0]
-    const h = { 'X-Device-Id': 'device-test-0001' }
-    // demo images live on the Unsplash CDN; stub the fetch so tests stay offline
-    const realFetch = globalThis.fetch
-    globalThis.fetch = (url, init) => (String(url).startsWith('https://images.unsplash.com') ? Promise.resolve(new Response(PNG, { headers: { 'content-type': 'image/png' } })) : realFetch(url, init))
-    try {
-      for (let i = 0; i < 2; i++) {
-        const r = await api('POST', '/api/tryon/photo', { headers: h, body: { personImage: PERSON, productId: pub._id } })
-        assert.equal(r.status, 200, JSON.stringify(r.data))
-        assert.equal(r.data.guest.used, i + 1)
-      }
-      const third = await api('POST', '/api/tryon/photo', { headers: h, body: { personImage: PERSON, productId: pub._id } })
-      assert.equal(third.status, 429)
-      assert.equal(third.data.code, 'GUEST_LIMIT')
-      const other = await api('POST', '/api/tryon/photo', { headers: { 'X-Device-Id': 'device-test-0002' }, body: { personImage: PERSON, productId: pub._id } })
-      assert.equal(other.status, 200)
-    } finally {
-      globalThis.fetch = realFetch
-    }
-  })
-})
-
 describe('credit requests and admin', () => {
   test('org requests credits, admin approves with an edited amount, cannot approve twice', async () => {
     const A = await register('req@shop.dev')
@@ -231,6 +170,25 @@ describe('credit requests and admin', () => {
 
     const rq2 = await api('POST', '/api/credits/requests', { token: A.token, body: { amount: 5 } })
     assert.equal((await api('POST', `/api/admin/credit-requests/${rq2.data.request._id}/reject`, { token: adminToken, body: { note: 'Not paid' } })).status, 200)
+  })
+
+  test('admin sets an exact balance and can make an account unlimited', async () => {
+    const A = await register('unl@shop.dev')
+    const id = A.user._id
+    const set = await api('POST', `/api/admin/users/${id}/credits`, { token: adminToken, body: { set: 3 } })
+    assert.equal(set.data.balance, 3)
+    assert.equal((await api('POST', `/api/admin/users/${id}/credits`, { token: adminToken, body: { set: 250 } })).data.balance, 250)
+    assert.equal((await api('POST', `/api/admin/users/${id}/credits`, { token: adminToken, body: { set: 250 } })).data.balance, 250) // no change
+    assert.equal((await api('POST', `/api/admin/users/${id}/credits`, { token: adminToken, body: { set: -1 } })).status, 400)
+    const tx = await Transaction.find({ org: id }).sort({ createdAt: 1 }).lean()
+    assert.deepEqual(tx.map(t => t.delta), [10, -7, 247])
+    assert.match(tx[2].note, /set to 250/)
+
+    const on = await api('PUT', `/api/admin/users/${id}`, { token: adminToken, body: { unlimitedCredits: true } })
+    assert.equal(on.data.user.unlimitedCredits, true)
+    assert.equal((await api('GET', '/api/auth/me', { token: A.token })).data.user.unlimitedCredits, true)
+    assert.equal((await api('GET', '/api/credits', { token: A.token })).data.unlimited, true)
+    assert.equal((await api('PUT', `/api/admin/users/${admin._id}`, { token: adminToken, body: { unlimitedCredits: true } })).status, 400)
   })
 
   test('org cannot reach admin routes', async () => {
@@ -296,9 +254,10 @@ function makeFakeVast() {
       if (state === 'stopped') i.actual_status = 'exited'
       return { success: true }
     },
-    async searchOffers() {
+    async searchOffers(query) {
+      this.lastQuery = query
       return [
-        { id: 11, gpu_name: 'RTX 4090', num_gpus: 1, gpu_ram: 24564, cpu_ram: 65536, reliability: 0.998, geolocation: 'Washington, US', dph_total: 0.454, cuda_max_good: 13.4, disk_space: 229 },
+        { id: 11, gpu_name: 'RTX 4090', num_gpus: 1, gpu_ram: 24564, cpu_ram: 65536, reliability: 0.998, geolocation: 'Washington, US', dph_total: 0.454, discounted_dph_total: 0.31, cuda_max_good: 13.4, disk_space: 229 },
         { id: 12, gpu_name: 'RTX 4090', num_gpus: 1, gpu_ram: 49152, cpu_ram: 72000, reliability: 0.99, geolocation: 'China, CN', dph_total: 0.3, cuda_max_good: 13.2, disk_space: 400 },
         { id: 13, gpu_name: 'RTX 5090', num_gpus: 1, gpu_ram: 32607, cpu_ram: 31744, reliability: 0.999, geolocation: 'South Korea, KR', dph_total: 0.517, cuda_max_good: 13, disk_space: 500 },
       ]
@@ -356,6 +315,21 @@ describe('GPU manager (Vast.ai)', () => {
     assert.equal(n.length, 0)
   })
 
+  test('offers can be filtered on-demand / reserved and show every GPU', async () => {
+    const res = await api('GET', '/api/admin/gpu/offers?type=reserved', { token: adminToken })
+    assert.equal(fake.lastQuery.type, 'reserved')
+    assert.equal(res.data.offers[0].reservedPricePerHour, 0.31)
+    assert.equal(res.data.offers[0].effectivePrice, 0.31)
+    const od = await api('GET', '/api/admin/gpu/offers?type=ondemand', { token: adminToken })
+    assert.equal(fake.lastQuery.type, 'ondemand')
+    assert.equal(od.data.offers[0].reservedPricePerHour, null)
+    const all = await api('GET', '/api/admin/gpu/offers?all=1', { token: adminToken })
+    assert.equal(fake.lastQuery.gpu_ram, undefined) // no WearAct filters sent
+    assert.deepEqual(all.data.offers.map(o => [o.id, o.wearact]).sort(), [[11, true], [12, false], [13, false]])
+    assert.match(all.data.offers.find(o => o.id === 13).wearactProblem, /RAM/)
+    assert.equal((await api('GET', '/api/admin/gpu/offers?type=bogus', { token: adminToken })).data.type, 'ondemand')
+  })
+
   test('rent adds the instance to the pool with the worker start script', async () => {
     const r = await api('POST', '/api/admin/gpu/rent', { token: adminToken, body: { offerId: 11, label: 'primary-4090' } })
     assert.equal(r.status, 201, JSON.stringify(r.data))
@@ -409,6 +383,58 @@ describe('GPU manager (Vast.ai)', () => {
 
     const other = await register('gpu-other@shop.dev')
     assert.equal((await api('GET', `/api/jobs/${jobId}`, { token: other.token })).status, 404)
+  })
+
+  test('guests get live video too, limited per device per day', async () => {
+    await setSettings({ guestDailyLimit: 2 })
+    const pub = (await api('GET', '/api/products/public')).data.products[0]
+    const h = { 'X-Device-Id': 'device-test-0001' }
+    assert.equal((await api('POST', '/api/tryon/photo', { headers: h, body: {} })).status, 404) // photo try-on is gone
+    assert.equal((await api('POST', '/api/gpu/wake', { headers: h })).status, 200)
+    const ids = []
+    for (let i = 0; i < 2; i++) {
+      const r = await api('POST', '/api/tryon/video', { headers: h, form: videoForm(pub._id) })
+      assert.equal(r.status, 202, JSON.stringify(r.data))
+      assert.equal(r.data.guest.used, i + 1)
+      ids.push(r.data.job._id)
+    }
+    const third = await api('POST', '/api/tryon/video', { headers: h, form: videoForm(pub._id) })
+    assert.equal(third.status, 429)
+    assert.equal(third.data.code, 'GUEST_LIMIT')
+    assert.equal((await api('GET', `/api/jobs/${ids[0]}`, { headers: h })).status, 200)
+    const other = { 'X-Device-Id': 'device-test-0002' }
+    assert.equal((await api('GET', `/api/jobs/${ids[0]}`, { headers: other })).status, 404) // another device cannot see it
+    assert.equal((await api('GET', `/api/jobs/${ids[0]}`, { token: org.token })).status, 404)
+    const priv = await Product.findOne({ org: org.user._id })
+    assert.equal((await api('POST', '/api/tryon/video', { headers: other, form: videoForm(String(priv._id)) })).status, 404) // guests only use the demo catalogue
+    const bad = new FormData(); bad.append('productId', pub._id); bad.append('video', new Blob([PNG], { type: 'video/mp4' }), 'x.mp4')
+    assert.equal((await api('POST', '/api/tryon/video', { headers: other, form: bad })).status, 400)
+    // the GPU never ran these: a failure gives the try-on back to the device
+    await gpu.failJob(await Job.findById(ids[1]), 'test')
+    assert.equal((await api('POST', '/api/tryon/video', { headers: h, form: videoForm(pub._id) })).status, 202)
+    await Job.updateMany({ org: null }, { status: 'failed', refunded: true })
+  })
+
+  test('org try-on is charged, scoped to its own garments and refused without credits', async () => {
+    const mine = await Product.findOne({ org: org.user._id })
+    const B = await register('gpu-b@shop.dev')
+    assert.equal((await api('POST', '/api/tryon/video', { token: B.token, form: videoForm(String(mine._id)) })).status, 404)
+    await User.updateOne({ _id: B.user._id }, { credits: 2 })
+    const bp = (await api('POST', '/api/products', { token: B.token, form: productForm({ name: 'B Tee' }) })).data.product
+    const empty = await api('POST', '/api/tryon/video', { token: B.token, form: videoForm(bp._id) })
+    assert.equal(empty.status, 402)
+    assert.equal(empty.data.code, 'INSUFFICIENT_CREDITS')
+    assert.equal((await User.findById(B.user._id)).credits, 2)
+    assert.equal((await api('POST', '/api/tryon/video', { token: adminToken, form: videoForm(bp._id) })).status, 403)
+
+    // unlimited: no credits needed, nothing charged, nothing to refund
+    await User.updateOne({ _id: B.user._id }, { credits: 0, unlimitedCredits: true })
+    const free = await api('POST', '/api/tryon/video', { token: B.token, form: videoForm(bp._id) })
+    assert.equal(free.status, 202, JSON.stringify(free.data))
+    assert.equal(free.data.job.cost, 0)
+    assert.equal((await User.findById(B.user._id)).credits, 0)
+    await gpu.failJob(await Job.findById(free.data.job._id), 'test')
+    assert.equal((await User.findById(B.user._id)).credits, 0)
   })
 
   test('stops the GPU after the idle time with no requests', async () => {

@@ -17,6 +17,7 @@ export const publicUser = u => ({
   phone: u.phone,
   status: u.status,
   credits: u.credits,
+  unlimitedCredits: !!u.unlimitedCredits,
   createdAt: u.createdAt,
 })
 

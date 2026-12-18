@@ -5,7 +5,6 @@ import { assertConfig, config } from './src/config.js'
 import { createApp, seedDemoCatalogue } from './src/app.js'
 import { getSettings } from './src/services.js'
 import { startGpuLoop, stopGpuLoop } from './src/gpu.js'
-import { providerChain } from './src/providers.js'
 import { vastConfigured } from './src/vast.js'
 
 assertConfig()
@@ -16,7 +15,7 @@ const seeded = await seedDemoCatalogue()
 if (seeded) console.log(`Seeded ${seeded} demo garments for guest mode`)
 
 const server = createApp().listen(config.port, () => {
-  console.log(`Drape server on :${config.port} · photo AI: ${providerChain().join(' → ') || 'NO KEYS'} · GPU: ${vastConfigured() ? 'Vast.ai' : 'not configured'}`)
+  console.log(`Drape server on :${config.port} · live video try-on · GPU: ${vastConfigured() ? 'Vast.ai' : 'not configured'}`)
 })
 server.requestTimeout = 16 * 60_000 // a live try-on upload can be slow on mobile data
 startGpuLoop()

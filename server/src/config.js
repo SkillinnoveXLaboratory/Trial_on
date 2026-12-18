@@ -15,23 +15,9 @@ export const config = {
   allowedOrigins: (env.ALLOWED_ORIGINS || '*').split(',').map(s => s.trim()).filter(Boolean),
   publicUrl: (env.PUBLIC_URL || '').replace(/\/+$/, ''),
 
-  // photo try-on providers
-  provider: (env.PROVIDER || (env.KIE_API_KEY ? 'kie' : 'gemini')).toLowerCase(),
-  fallback: env.FALLBACK !== 'off',
-  kieKey: env.KIE_API_KEY || '',
-  kieModel: env.KIE_MODEL || 'bytedance/seedream-v4-edit',
-  kieResolution: env.KIE_RESOLUTION || '1K',
-  kieBase: env.KIE_BASE_URL || 'https://api.kie.ai',
-  kieUpload: env.KIE_UPLOAD_URL || 'https://kieai.redpandaai.co',
-  geminiKey: env.GEMINI_API_KEY || '',
-  geminiModel: env.GEMINI_MODEL || 'gemini-3.1-flash-lite-image',
-  mockAi: env.MOCK_AI === '1',
-
   // limits
   maxImageBytes: num(env.MAX_IMAGE_MB, 8) * 1024 * 1024,
   maxVideoBytes: num(env.MAX_VIDEO_MB, 12) * 1024 * 1024,
-  legacyRatePerHour: num(env.RATE_LIMIT_PER_HOUR, 30),
-  legacyDailyLimit: num(env.DAILY_LIMIT, 400),
 
   // GPU (Vast.ai) – the key never leaves the server
   vastKey: env.VAST_API_KEY || '',

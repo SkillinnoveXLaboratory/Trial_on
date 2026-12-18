@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { FlatList, ImageBackground, Pressable, RefreshControl, StyleSheet, TextInput, View } from 'react-native'
 import { Image } from 'expo-image'
 import { LinearGradient } from 'expo-linear-gradient'
-import { Camera, Check, Coins, Heart, History, Plus, Search, Shirt, Sparkles, Video } from 'lucide-react-native'
+import { Check, Coins, Heart, History, Plus, Search, Shirt, Sparkles, Video } from 'lucide-react-native'
 import { garmentThumb } from '../lib/api'
 import { money, greeting, initials } from '../lib/format'
 import { colors, font, shadow } from '../lib/theme'
@@ -10,7 +10,7 @@ import { Btn, Chip, Empty, ErrorBox, Loading, T } from '../components/ui'
 
 const HERO = 'https://images.unsplash.com/photo-1586790170083-2f9ceadc732d?auto=format&fit=crop&w=700&q=80'
 
-export function Home({ user, isOrg, catalog, reloadCatalog, garment, setGarment, liked, setLiked, history, startTryOn, startLive, go, navPad }) {
+export function Home({ user, isOrg, catalog, reloadCatalog, garment, setGarment, liked, setLiked, history, startTryOn, go, navPad }) {
   const [cat, setCat] = useState('All')
   const [q, setQ] = useState('')
   const [refreshing, setRefreshing] = useState(false)
@@ -32,7 +32,7 @@ export function Home({ user, isOrg, catalog, reloadCatalog, garment, setGarment,
         {isOrg ? (
           <Pressable onPress={() => go('credits')} style={st.credits} accessibilityLabel="Credits">
             <Coins size={15} color={colors.lime} />
-            <T w={800} size={13} color="#fff">{user?.credits ?? 0}</T>
+            <T w={800} size={13} color="#fff">{user?.unlimitedCredits ? '∞' : user?.credits ?? 0}</T>
           </Pressable>
         ) : null}
         <Pressable onPress={() => go('profile')} style={st.avatar} accessibilityLabel="Profile">
@@ -43,12 +43,11 @@ export function Home({ user, isOrg, catalog, reloadCatalog, garment, setGarment,
       <View style={{ paddingHorizontal: 18 }}>
         <ImageBackground source={{ uri: HERO }} style={st.hero} imageStyle={{ borderRadius: 24 }}>
           <LinearGradient colors={['rgba(11,11,15,0.92)', 'rgba(11,11,15,0.25)']} start={{ x: 0.3, y: 0.5 }} end={{ x: 1, y: 0.5 }} style={[StyleSheet.absoluteFill, { borderRadius: 24 }]} />
-          <View style={st.heroPill}><Sparkles size={12} color={colors.ink} /><T w={800} size={11}>AI Try-On</T></View>
-          <T w={800} size={22} color="#fff" style={{ marginTop: 12, lineHeight: 27 }}>See any outfit{'\n'}on you, instantly</T>
-          <T size={12} color="rgba(255,255,255,0.7)" style={{ marginTop: 6, marginBottom: 14, maxWidth: 210 }}>Take a selfie and our AI dresses you in the look.</T>
+          <View style={st.heroPill}><Sparkles size={12} color={colors.ink} /><T w={800} size={11}>Live Try-On</T></View>
+          <T w={800} size={22} color="#fff" style={{ marginTop: 12, lineHeight: 27 }}>See any outfit{'\n'}move with you</T>
+          <T size={12} color="rgba(255,255,255,0.7)" style={{ marginTop: 6, marginBottom: 14, maxWidth: 210 }}>Record a 5-second clip and watch yourself wearing the look.</T>
           <View style={{ flexDirection: 'row', gap: 8 }}>
-            <Pressable style={st.heroBtn} onPress={() => startTryOn(garment || list[0])}><Camera size={16} color={colors.ink} /><T w={700} size={13}>Start try-on</T></Pressable>
-            {isOrg ? <Pressable style={[st.heroBtn, { backgroundColor: colors.lime }]} onPress={() => startLive(garment || list[0])}><Video size={16} color={colors.ink} /><T w={700} size={13}>Live</T></Pressable> : null}
+            <Pressable style={[st.heroBtn, { backgroundColor: colors.lime }]} onPress={() => startTryOn(garment || list[0])}><Video size={16} color={colors.ink} /><T w={700} size={13}>Start live try-on</T></Pressable>
           </View>
         </ImageBackground>
 
@@ -101,7 +100,7 @@ export function Home({ user, isOrg, catalog, reloadCatalog, garment, setGarment,
             <T size={11} color="rgba(255,255,255,0.55)">1 item selected</T>
             <T w={700} size={14} color="#fff" numberOfLines={1}>{garment.name}</T>
           </View>
-          <Pressable style={st.ctaBtn} onPress={() => startTryOn(garment)}><Camera size={16} color={colors.ink} /><T w={700} size={13}>Try on</T></Pressable>
+          <Pressable style={st.ctaBtn} onPress={() => startTryOn(garment)}><Video size={16} color={colors.ink} /><T w={700} size={13}>Try on</T></Pressable>
         </View>
       ) : null}
     </View>

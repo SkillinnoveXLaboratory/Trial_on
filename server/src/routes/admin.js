@@ -48,10 +48,10 @@ r.get('/stats', async (_req, res) => {
   for (let i = 6; i >= 0; i--) {
     const d = new Date(now - i * DAY)
     const key = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d)
-    const row = { date: key, label: new Intl.DateTimeFormat('en-IN', { weekday: 'short', timeZone: 'Asia/Kolkata' }).format(d), photo: 0, video: 0, failed: 0 }
+    const row = { date: key, label: new Intl.DateTimeFormat('en-IN', { weekday: 'short', timeZone: 'Asia/Kolkata' }).format(d), tryons: 0, failed: 0 }
     for (const w of weekly.filter(x => x._id.d === key)) {
       if (w._id.s === 'failed') row.failed += w.n
-      else row[w._id.k] += w.n
+      else row.tryons += w.n
     }
     days.push(row)
   }
@@ -169,6 +169,10 @@ r.put('/users/:id', async (req, res) => {
     user.status = changes.status = b.status
     if (b.status === 'suspended') user.tokenVersion += 1 // ends their sessions now
   }
+  if (b.unlimitedCredits !== undefined && !!b.unlimitedCredits !== !!user.unlimitedCredits) {
+    if (user.role !== 'org') throw httpError(400, 'Credits are only for organisation accounts')
+    user.unlimitedCredits = changes.unlimitedCredits = !!b.unlimitedCredits
+  }
   if (b.password) {
     validatePassword(b.password)
     user.passwordHash = await hashPassword(b.password)
@@ -201,11 +205,17 @@ r.post('/users/:id/credits', async (req, res) => {
   const user = await User.findById(assertId(req.params.id)).lean()
   if (!user) throw httpError(404, 'User not found')
   if (user.role !== 'org') throw httpError(400, 'Credits are only for organisation accounts')
-  const amount = intIn(req.body?.amount, -1_000_000, 1_000_000, 'Amount')
-  if (!amount) throw httpError(400, 'Amount cannot be zero')
   const note = str(req.body?.note, 300)
-  const out = await addCredits(user._id, amount, amount > 0 ? 'topup' : 'adjust', { by: req.user._id, note: note || (amount > 0 ? 'Added by admin' : 'Deducted by admin') })
-  await audit(req, 'credits.adjust', user._id, { amount, note })
+  // Either { amount: +/-N } to add or deduct, or { set: N } to make the balance exactly N.
+  const setTo = req.body?.set !== undefined && req.body?.set !== '' ? intIn(req.body.set, 0, 10_000_000, 'Balance') : null
+  const amount = setTo !== null ? setTo - user.credits : intIn(req.body?.amount, -1_000_000, 1_000_000, 'Amount')
+  if (!amount) {
+    if (setTo !== null) return res.json({ balance: user.credits })
+    throw httpError(400, 'Amount cannot be zero')
+  }
+  const auto = setTo !== null ? `Balance set to ${setTo} by admin` : amount > 0 ? 'Added by admin' : 'Deducted by admin'
+  const out = await addCredits(user._id, amount, amount > 0 ? 'topup' : 'adjust', { by: req.user._id, note: note || auto })
+  await audit(req, 'credits.adjust', user._id, { amount, set: setTo ?? undefined, note })
   res.json(out)
 })
 
@@ -329,7 +339,6 @@ r.get('/jobs', async (req, res) => {
   const { limit, skip, page: p } = page(req)
   const filter = {}
   if (['queued', 'starting_gpu', 'processing', 'done', 'failed'].includes(req.query.status)) filter.status = req.query.status
-  if (['photo', 'video'].includes(req.query.kind)) filter.kind = req.query.kind
   if (req.query.org) filter.org = assertId(String(req.query.org), 'org')
   const [jobs, total] = await Promise.all([
     Job.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).select('-input -result').populate('org', 'name orgName').lean(),
@@ -348,7 +357,6 @@ r.put('/settings', async (req, res) => {
   const b = req.body || {}
   const set = {}
   const n = (k, min, max, label) => { if (b[k] !== undefined) set[k] = intIn(b[k], min, max, label) }
-  n('creditCostPhoto', 0, 1000, 'Photo try-on cost')
   n('creditCostVideo', 0, 1000, 'Live try-on cost')
   n('welcomeCredits', 0, 100000, 'Welcome credits')
   n('guestDailyLimit', 0, 1000, 'Guest daily limit')

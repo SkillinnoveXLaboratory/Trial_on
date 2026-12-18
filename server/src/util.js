@@ -51,18 +51,6 @@ export function sniffVideo(buf) {
 }
 
 const DATA_URL = /^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=\s]+)$/
-export function parseDataUrl(dataUrl, label, maxBytes) {
-  const m = typeof dataUrl === 'string' && dataUrl.match(DATA_URL)
-  if (!m) throw httpError(400, `${label} must be a PNG, JPEG or WebP image`)
-  const b64 = m[2].replace(/\s/g, '')
-  const buf = Buffer.from(b64, 'base64')
-  if (buf.length > maxBytes) throw httpError(413, `${label} is too large`)
-  const mime = sniffImage(buf)
-  if (!mime) throw httpError(400, `${label} is not a valid image`)
-  return { mimeType: mime, data: buf.toString('base64'), buffer: buf, dataUrl: `data:${mime};base64,${buf.toString('base64')}` }
-}
-
-/* ---------- small in-memory rate limiter (per process) ---------- */
 export function rateLimit({ windowMs, max, key = req => req.ip, message = 'Too many requests. Please wait a moment and try again.' }) {
   if (config.isTest) max *= 100 // the test suite signs up many accounts from one IP
   const hits = new Map()
@@ -88,24 +76,6 @@ export function rateLimit({ windowMs, max, key = req => req.ip, message = 'Too m
 }
 
 export const clean = (s, max = 80) => String(s || '').replace(/[^\p{L}\p{N} ,.'&()/-]/gu, '').slice(0, max)
-
-export function buildPrompt(g = {}) {
-  const name = clean(g.name) || 'the garment'
-  const type = clean(g.type) || 'garment'
-  const area = g.fullOutfit || g.full
-    ? 'Replace the full outfit with the dress.'
-    : 'Replace only the upper-body clothing; keep trousers/lower clothing unchanged.'
-  return [
-    'Virtual try-on.',
-    `Image 1 is a photo of a customer. Image 2 shows a catalogue garment: "${name}" (${type}).`,
-    'Create a photorealistic photo of the SAME person from image 1 wearing the garment from image 2.',
-    "Keep the person's face, identity, skin tone, hair, body shape, pose, expression, background, lighting and camera framing exactly as in image 1.",
-    area,
-    "Reproduce the garment's colour, fabric texture, pattern, print, collar, buttons and cut faithfully, with natural fit, folds and shadows.",
-    'Ignore any other person, mannequin, hanger or background in image 2.',
-    'Output one image only.',
-  ].join(' ')
-}
 
 // Prompt for WearAct video try-on ([image1] = the garment reference).
 export function buildVideoPrompt(g = {}) {

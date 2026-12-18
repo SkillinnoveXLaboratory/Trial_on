@@ -105,15 +105,23 @@ export function vast() {
 export const vastConfigured = () => !!override || !!config.vastKey
 export function setVastClient(fake) { override = fake } // tests only
 
-/* ---------- WearAct-capable offer filter ---------- */
-export function offerQuery(g) {
-  return {
-    limit: 80,
-    type: 'ondemand',
+/* ---------- offer search ---------- */
+// type: 'ondemand' (pay per hour, stop/start any time) or 'reserved' (same machines, discounted when you prepay).
+// all: false = only machines that meet the WearAct rules; true = every rentable single-GPU machine.
+export const OFFER_TYPES = ['ondemand', 'reserved']
+export function offerQuery(g, { type = 'ondemand', all = false } = {}) {
+  const base = {
+    limit: all ? 200 : 80,
+    type: OFFER_TYPES.includes(type) ? type : 'ondemand',
     verified: { eq: true },
     rentable: { eq: true },
     rented: { eq: false },
     num_gpus: { eq: 1 },
+    order: [['dph_total', 'asc']],
+  }
+  if (all) return base
+  return {
+    ...base,
     gpu_ram: { gte: Math.round(g.minGpuRamGb * 1000) },
     cpu_ram: { gte: Math.round(g.minCpuRamGb * 950) },
     reliability: { gte: g.minReliability },
@@ -121,7 +129,6 @@ export function offerQuery(g) {
     disk_space: { gte: g.diskGb },
     dph_total: { lte: g.maxPricePerHour },
     ...(g.excludeCountries?.length ? { geolocation: { notin: g.excludeCountries } } : {}),
-    order: [['dph_total', 'asc']],
   }
 }
 
@@ -130,36 +137,52 @@ const countryOf = loc => {
   return m ? m[1] : ''
 }
 
-// Double-checks every rule locally (the API may ignore unknown filters) and returns a clean shape.
-export function normaliseOffers(raw, g) {
-  const excluded = new Set((g.excludeCountries || []).map(s => s.toUpperCase()))
+// Why an offer cannot run WearAct ('' = it can). Checked locally because the API may ignore unknown filters.
+function wearactProblem(o, g, excluded) {
+  if (o.gpuRamGb < g.minGpuRamGb - 1) return `GPU memory ${o.gpuRamGb} GB < ${g.minGpuRamGb} GB`
+  if (o.cpuRamGb < g.minCpuRamGb * 0.95) return `RAM ${o.cpuRamGb} GB < ${g.minCpuRamGb} GB`
+  if (o.reliability < g.minReliability) return `Reliability ${(o.reliability * 100).toFixed(1)}% too low`
+  if (o.cuda && o.cuda < g.minCuda) return `CUDA ${o.cuda} < ${g.minCuda}`
+  if (o.pricePerHour > g.maxPricePerHour) return `Above your price cap $${g.maxPricePerHour}/h`
+  if (o.country && excluded.has(o.country)) return `Country ${o.country} is excluded`
+  return ''
+}
+
+// Clean shape for the admin panel. all=false keeps only WearAct-capable offers; all=true keeps every offer and marks them.
+export function normaliseOffers(raw, g, { all = false, type = 'ondemand' } = {}) {
+  const excluded = new Set((g.excludeCountries || []).map(x => x.toUpperCase()))
   return raw
-    .map(o => ({
-      id: o.id ?? o.ask_contract_id,
-      gpuName: o.gpu_name || '',
-      numGpus: o.num_gpus || 1,
-      gpuRamGb: Math.round((o.gpu_ram || 0) / 1024),
-      cpuRamGb: Math.round((o.cpu_ram || 0) / 1024),
-      cpuName: o.cpu_name || '',
-      reliability: Number(o.reliability ?? o.reliability2 ?? 0),
-      location: o.geolocation || '',
-      country: countryOf(o.geolocation),
-      pricePerHour: Number(o.dph_total || 0),
-      cuda: Number(o.cuda_max_good || 0),
-      diskGb: Math.round(o.disk_space || 0),
-      inetDownMbps: Math.round(o.inet_down || 0),
-      dlperf: Math.round((o.dlperf || 0) * 10) / 10,
-      datacenter: !!o.hosting_type || /datacenter/i.test(o.host_type || ''),
-      verified: o.verified !== false,
-    }))
-    .filter(o => o.id
-      && o.gpuRamGb >= g.minGpuRamGb - 1
-      && o.cpuRamGb >= g.minCpuRamGb * 0.95
-      && o.reliability >= g.minReliability
-      && (!o.cuda || o.cuda >= g.minCuda)
-      && o.pricePerHour <= g.maxPricePerHour
-      && !(o.country && excluded.has(o.country)))
-    .sort((a, b) => a.pricePerHour - b.pricePerHour)
+    .map(o => {
+      const onDemand = Number(o.dph_total || 0)
+      const discounted = Number(o.discounted_dph_total || 0)
+      const offer = {
+        id: o.id ?? o.ask_contract_id,
+        type,
+        gpuName: o.gpu_name || '',
+        numGpus: o.num_gpus || 1,
+        gpuRamGb: Math.round((o.gpu_ram || 0) / 1024),
+        cpuRamGb: Math.round((o.cpu_ram || 0) / 1024),
+        cpuName: o.cpu_name || '',
+        reliability: Number(o.reliability ?? o.reliability2 ?? 0),
+        location: o.geolocation || '',
+        country: countryOf(o.geolocation),
+        pricePerHour: onDemand,
+        // reserved: the price after the prepay discount (Vast gives up to ~40% for 1–3 months prepaid)
+        reservedPricePerHour: type === 'reserved' && discounted > 0 && discounted < onDemand ? discounted : null,
+        cuda: Number(o.cuda_max_good || 0),
+        diskGb: Math.round(o.disk_space || 0),
+        inetDownMbps: Math.round(o.inet_down || 0),
+        dlperf: Math.round((o.dlperf || 0) * 10) / 10,
+        datacenter: !!o.hosting_type || /datacenter/i.test(o.host_type || ''),
+        verified: o.verified !== false,
+      }
+      offer.wearactProblem = wearactProblem(offer, g, excluded)
+      offer.wearact = !offer.wearactProblem
+      offer.effectivePrice = offer.reservedPricePerHour ?? offer.pricePerHour
+      return offer
+    })
+    .filter(o => o.id && (all || o.wearact))
+    .sort((x, y) => x.effectivePrice - y.effectivePrice)
 }
 
 // Body for PUT /asks/{id}: worker image + onstart script that installs WearAct and starts the worker.

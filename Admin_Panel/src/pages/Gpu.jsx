@@ -8,7 +8,7 @@ const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const POWER = [
   ["auto", "Auto", "fa-wand-magic-sparkles", "Starts on the first live try-on, stops after the idle time. Inside the schedule it stays on."],
   ["on", "Always on", "fa-power-off", "Keeps one GPU running now, even with no customers. Costs money every hour."],
-  ["off", "Off", "fa-moon", "Stops every GPU. Live try-on is unavailable; photo try-on still works."],
+  ["off", "Off", "fa-moon", "Stops every GPU. Try-on is unavailable in the app until you switch it back on."],
 ];
 const STATE_TEXT = {
   ready: "Ready", busy: "Busy", starting: "Starting", off: "Stopped", offline: "Offline", destroyed: "Destroyed",
@@ -178,9 +178,16 @@ function RulesCard({ gpu }) {
   );
 }
 
+const OFFER_TYPES = [
+  ["ondemand", "On-demand", "Pay per running hour. Stop and start any time, which suits the 5-minute auto-stop."],
+  ["reserved", "Reserved", "The same machines with a discount (up to about 40%) when you prepay 1–3 months for one instance in the Vast.ai console. Best for a GPU that runs all shop hours."],
+];
+
 function OffersCard({ canRent, onRented }) {
   const toast = useToast();
   const [search, setSearch] = useState(null);
+  const [type, setType] = useState("ondemand");
+  const [scope, setScope] = useState("wearact");
   const [maxPrice, setMaxPrice] = useState("");
   const [gpuName, setGpuName] = useState("");
   const [renting, setRenting] = useState(null);
@@ -191,33 +198,74 @@ function OffersCard({ canRent, onRented }) {
     onSuccess: (out) => { toast(`Rented ${out.server.gpuName}. It is installing WearAct now (about 25–50 min the first time).`); setRenting(null); onRented?.(); },
     onError: (err) => toast(err.message, "error"),
   });
-  const find = () => setSearch({ maxPrice: maxPrice || undefined, gpu: gpuName || undefined, t: Date.now() });
+  const find = (next = {}) => {
+    const t = next.type ?? type;
+    const sc = next.scope ?? scope;
+    setSearch({ type: t, all: sc === "all" ? 1 : undefined, maxPrice: sc === "all" ? undefined : maxPrice || undefined, gpu: gpuName || undefined, ts: Date.now() });
+  };
+  const pickType = (t) => { setType(t); if (search) find({ type: t }); };
+  const pickScope = (sc) => { setScope(sc); if (search) find({ scope: sc }); };
   const rules = offers.data?.rules;
+  const reserved = type === "reserved";
+  const list = offers.data?.offers || [];
+  const ready = list.filter((o) => o.wearact).length;
+
   return (
     <Card
-      title="Available GPUs that can run WearAct" className="col-span-12"
+      title={scope === "all" ? "All available GPUs on Vast.ai" : "Available GPUs that can run WearAct"} className="col-span-12"
       actions={<>
-        <input className="input w-32" placeholder="GPU name" value={gpuName} onChange={(e) => setGpuName(e.target.value)} />
-        <input className="input w-28" type="number" step="0.05" placeholder="Max $/h" value={maxPrice} onChange={(e) => setMaxPrice(e.target.value)} />
-        <button type="button" className="btn-primary" onClick={find} disabled={offers.isFetching}><i className={`fa-solid ${offers.isFetching ? "fa-circle-notch fa-spin" : "fa-magnifying-glass"}`} /> {search ? "Search again" : "Find GPUs"}</button>
+        <input className="input w-32" placeholder="GPU name" value={gpuName} onChange={(e) => setGpuName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && find()} />
+        {scope !== "all" && <input className="input w-28" type="number" step="0.05" placeholder="Max $/h" value={maxPrice} onChange={(e) => setMaxPrice(e.target.value)} />}
+        <button type="button" className="btn-primary" onClick={() => find()} disabled={offers.isFetching}><i className={`fa-solid ${offers.isFetching ? "fa-circle-notch fa-spin" : "fa-magnifying-glass"}`} /> {search ? "Search again" : "Find GPUs"}</button>
       </>}
     >
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+        <div className="inline-flex rounded-lg bg-gray-100 p-1">
+          {OFFER_TYPES.map(([id, name]) => (
+            <button key={id} type="button" onClick={() => pickType(id)} className={`px-4 py-1.5 rounded-md text-xs font-bold transition ${type === id ? "bg-white text-gray-900 shadow-sm" : "text-gray-500 hover:text-gray-800"}`}>{name}</button>
+          ))}
+        </div>
+        <div className="inline-flex rounded-lg bg-gray-100 p-1">
+          {[["wearact", "WearAct-ready only"], ["all", "All GPUs"]].map(([id, name]) => (
+            <button key={id} type="button" onClick={() => pickScope(id)} className={`px-4 py-1.5 rounded-md text-xs font-bold transition ${scope === id ? "bg-white text-gray-900 shadow-sm" : "text-gray-500 hover:text-gray-800"}`}>{name}</button>
+          ))}
+        </div>
+      </div>
+      <p className="text-[11px] text-gray-500 mb-3"><i className="fa-solid fa-circle-info text-gray-400" /> {OFFER_TYPES.find((t) => t[0] === type)[2]}</p>
+
       {!search ? (
-        <EmptyState icon="fa-solid fa-server" title="Search the Vast.ai market" text="Lists on-demand GPUs that meet the WearAct rules, cheapest first. Prices change every minute." />
+        <EmptyState icon="fa-solid fa-server" title="Search the Vast.ai market" text="Choose on-demand or reserved, and WearAct-ready or all GPUs, then press Find GPUs. Cheapest first; prices change every minute." />
       ) : offers.isPending ? <Spinner label="Asking Vast.ai…" /> : offers.isError ? <ErrorState error={offers.error} onRetry={() => offers.refetch()} /> : (
         <>
-          {rules && <p className="text-[11px] text-gray-400 mb-3">Rules: {rules.minGpuRamGb}+ GB VRAM · {rules.minCpuRamGb}+ GB RAM · reliability ≥ {rules.minReliability} · CUDA ≥ {rules.minCuda} · up to {usd(rules.maxPricePerHour, 2)}/h · {rules.diskGb} GB disk{rules.excludeCountries?.length ? ` · skipping ${rules.excludeCountries.join(", ")}` : ""}</p>}
+          {rules && scope !== "all" && <p className="text-[11px] text-gray-400 mb-3">Rules: {rules.minGpuRamGb}+ GB VRAM · {rules.minCpuRamGb}+ GB RAM · reliability ≥ {rules.minReliability} · CUDA ≥ {rules.minCuda} · up to {usd(rules.maxPricePerHour, 2)}/h · {rules.diskGb} GB disk{rules.excludeCountries?.length ? ` · skipping ${rules.excludeCountries.join(", ")}` : ""}</p>}
+          {scope === "all" && <p className="text-[11px] text-gray-400 mb-3">{num(list.length)} GPUs · {num(ready)} can run WearAct. Only WearAct-ready GPUs can be rented from here.</p>}
           <Table
-            rows={offers.data.offers}
-            empty={<EmptyState icon="fa-solid fa-filter-circle-xmark" title="No GPU meets the rules right now" text="Try a higher max price, or relax the rental rules." />}
+            rows={list}
+            empty={<EmptyState icon="fa-solid fa-filter-circle-xmark" title={scope === "all" ? "No GPUs returned" : "No GPU meets the rules right now"} text={scope === "all" ? "Try again in a minute." : "Try a higher max price, switch to All GPUs, or relax the rental rules."} />}
             columns={[
               { key: "gpu", label: "GPU", render: (o) => <div><p className="font-bold text-gray-800">{o.numGpus > 1 ? `${o.numGpus}× ` : ""}{o.gpuName}</p><p className="text-[11px] text-gray-400">{o.gpuRamGb} GB VRAM · {o.cpuRamGb} GB RAM</p></div> },
+              { key: "wearact", label: "WearAct", render: (o) => (o.wearact ? <Badge tone="green">Ready</Badge> : <span title={o.wearactProblem}><Badge tone="gray">No</Badge><span className="block text-[10px] text-gray-400 mt-0.5 max-w-[11rem] truncate">{o.wearactProblem}</span></span>) },
               { key: "location", label: "Location", render: (o) => <span>{o.location || "—"}{o.datacenter && <Badge tone="indigo"> DC</Badge>}</span> },
               { key: "reliability", label: "Reliability", render: (o) => `${(o.reliability * 100).toFixed(1)}%` },
-              { key: "cuda", label: "CUDA", render: (o) => o.cuda },
+              { key: "cuda", label: "CUDA", render: (o) => o.cuda || "—" },
               { key: "net", label: "Download", render: (o) => `${num(o.inetDownMbps)} Mbps` },
-              { key: "price", label: "Price", render: (o) => <b className="text-gray-800">{usd(o.pricePerHour)}/h</b> },
-              { key: "rent", label: "", className: "text-right", render: (o) => <button type="button" className="btn-success" disabled={!canRent} title={canRent ? "" : "Set VAST_API_KEY and WORKER_TOKEN first"} onClick={() => { setRenting(o); setLabel(""); }}><i className="fa-solid fa-plus" /> Rent</button> },
+              {
+                key: "price", label: reserved ? "Reserved price" : "Price",
+                render: (o) => (reserved && o.reservedPricePerHour ? (
+                  <div>
+                    <b className="text-emerald-600">{usd(o.reservedPricePerHour)}/h</b>
+                    <p className="text-[10px] text-gray-400"><s>{usd(o.pricePerHour)}</s> on-demand · −{Math.round((1 - o.reservedPricePerHour / o.pricePerHour) * 100)}%</p>
+                  </div>
+                ) : <b className="text-gray-800">{usd(o.pricePerHour)}/h</b>),
+              },
+              {
+                key: "rent", label: "", className: "text-right",
+                render: (o) => (
+                  <button type="button" className="btn-success" disabled={!canRent || !o.wearact}
+                    title={!o.wearact ? `Cannot run WearAct: ${o.wearactProblem}` : canRent ? "" : "Set VAST_API_KEY and WORKER_TOKEN first"}
+                    onClick={() => { setRenting(o); setLabel(""); }}><i className="fa-solid fa-plus" /> Rent</button>
+                ),
+              },
             ]}
           />
         </>
@@ -230,6 +278,9 @@ function OffersCard({ canRent, onRented }) {
           <div className="space-y-3 text-sm text-gray-600">
             <p><b>{renting.gpuName}</b> in {renting.location || "an unknown location"} · {renting.gpuRamGb} GB VRAM · {renting.cpuRamGb} GB RAM.</p>
             <Notice tone="amber">Vast.ai bills your account from now: about <b>{usd(renting.pricePerHour, 2)} per running hour</b>, plus a small storage fee while it is stopped. The first start downloads WearAct (about 25–50 min). Later starts take 3–4 min.</Notice>
+            {renting.type === "reserved" && (
+              <Notice tone="blue">This starts as an on-demand rental. To get the reserved price{renting.reservedPricePerHour ? ` (about ${usd(renting.reservedPricePerHour, 2)}/h)` : ""}, prepay credit for this instance in the Vast.ai console (Instances → the instance → Reserve). Prepaid credit is locked to this one machine and is not refunded if you destroy it.</Notice>
+            )}
             <Field label="Name (optional)"><input className="input" value={label} onChange={(e) => setLabel(e.target.value)} maxLength={60} placeholder="e.g. main-gpu" /></Field>
           </div>
         )}

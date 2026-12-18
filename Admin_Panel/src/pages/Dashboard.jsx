@@ -38,9 +38,9 @@ const greetingWord = () => {
   return hour < 12 ? "Good morning," : hour < 17 ? "Good day," : "Good evening,";
 };
 
-// "Weekly Performance Insights": one track per day, photo try-ons (blue) and live try-ons (amber) as dots.
+// "Weekly Performance Insights": one track per day, finished live try-ons (amber) and failed ones (red) as dots.
 function WeeklyRange({ weekly }) {
-  const max = Math.max(4, ...weekly.flatMap((d) => [d.photo, d.video]));
+  const max = Math.max(4, ...weekly.flatMap((d) => [d.tryons, d.failed]));
   const step = Math.ceil(max / 6);
   const top = step * 6;
   const pct = (value) => `${(value / top) * 100}%`;
@@ -48,16 +48,16 @@ function WeeklyRange({ weekly }) {
     <>
       <div className="space-y-4 py-2">
         {weekly.map((day) => {
-          const low = Math.min(day.photo, day.video);
-          const high = Math.max(day.photo, day.video);
+          const low = Math.min(day.tryons, day.failed);
+          const high = Math.max(day.tryons, day.failed);
           return (
-            <div key={day.date} className="grid grid-cols-12 items-center text-xs" title={`${day.label}: ${day.photo} photo, ${day.video} live, ${day.failed} failed`}>
+            <div key={day.date} className="grid grid-cols-12 items-center text-xs" title={`${day.label}: ${day.tryons} live try-ons, ${day.failed} failed`}>
               <span className="col-span-2 sm:col-span-1 font-medium text-gray-400">{day.label}</span>
               <div className="col-span-9 sm:col-span-10 relative px-1">
                 <div className="range-bar w-full">
                   <div className="range-fill" style={{ left: pct(low), width: pct(high - low) }} />
-                  <div className="range-dot" style={{ left: pct(day.photo) }} />
-                  <div className="range-dot alt" style={{ left: pct(day.video) }} />
+                  <div className="range-dot bad" style={{ left: pct(day.failed) }} />
+                  <div className="range-dot alt" style={{ left: pct(day.tryons) }} />
                 </div>
               </div>
               <span className={`col-span-1 text-right font-semibold ${day.failed ? "text-rose-500" : "text-gray-300"}`}>{day.failed || "0"}</span>
@@ -162,8 +162,8 @@ export default function Dashboard() {
           <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
             <h2 className="card-title">Weekly Performance Insights</h2>
             <div className="flex items-center gap-4 text-xs text-gray-500">
-              <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-[#2563eb]" />Photo try-on</span>
-              <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-[#f59e0b]" />Live try-on</span>
+              <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-[#f59e0b]" />Live try-ons</span>
+              <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-[#f43f5e]" />Failed</span>
             </div>
           </div>
           <WeeklyRange weekly={d.weekly} />
@@ -203,15 +203,14 @@ export default function Dashboard() {
         <div className="col-span-12 card">
           <div className="flex items-center justify-between mb-4">
             <h2 className="card-title">Try-ons this week</h2>
-            <span className="text-xs text-gray-400">All time: {num(d.tryons.byKind.photo || 0)} photo · {num(d.tryons.byKind.video || 0)} live</span>
+            <span className="text-xs text-gray-400">All time: {num(d.tryons.byKind.video || 0)} live try-ons</span>
           </div>
           <div className="h-56">
             <Bar
               data={{
                 labels: d.weekly.map((w) => w.label),
                 datasets: [
-                  { label: "Photo", data: d.weekly.map((w) => w.photo), backgroundColor: "#2563eb", borderRadius: 4, maxBarThickness: 26 },
-                  { label: "Live", data: d.weekly.map((w) => w.video), backgroundColor: "#f59e0b", borderRadius: 4, maxBarThickness: 26 },
+                  { label: "Live try-ons", data: d.weekly.map((w) => w.tryons), backgroundColor: "#f59e0b", borderRadius: 4, maxBarThickness: 26 },
                   { label: "Failed", data: d.weekly.map((w) => w.failed), backgroundColor: "#f43f5e", borderRadius: 4, maxBarThickness: 26 },
                 ],
               }}
