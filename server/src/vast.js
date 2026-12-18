@@ -140,10 +140,11 @@ export function autoRentQuery(g) {
   if (g.gpuNames?.length) q.gpu_name = { in: g.gpuNames }
   return q
 }
-export function autoRentCandidates(raw, g) {
+export function autoRentCandidates(raw, g, badMachines = new Set()) {
   const names = (g.gpuNames || []).map(n => n.toLowerCase())
   return normaliseOffers(raw, g)
     .filter(o => o.pricePerHour >= (g.minPricePerHour || 0))
+    .filter(o => o.machineId == null || !badMachines.has(Number(o.machineId)))
     .filter(o => !names.length || names.some(n => o.gpuName.toLowerCase() === n))
     .sort((a, b) => a.pricePerHour - b.pricePerHour || b.reliability - a.reliability)
 }
@@ -173,6 +174,7 @@ export function normaliseOffers(raw, g, { all = false, type = 'ondemand' } = {})
       const discounted = Number(o.discounted_dph_total || 0)
       const offer = {
         id: o.id ?? o.ask_contract_id,
+        machineId: o.machine_id ?? null,
         type,
         gpuName: o.gpu_name || '',
         numGpus: o.num_gpus || 1,

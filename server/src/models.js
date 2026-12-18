@@ -134,10 +134,21 @@ const gpuServerSchema = new Schema({
   lastStopAt: Date,
   failures: { type: Number, default: 0 },
   auto: { type: Boolean, default: false }, // rented by the auto-rent rule; destroyed and replaced when it fails
+  machineId: Number, // Vast machine, so a machine that failed is not rented again
   liveUrl: { type: String, default: '' }, // https tunnel to the worker, reported by its heartbeat
   createdBy: ref('User'),
 }, { timestamps: true })
 export const GpuServer = model('GpuServer', gpuServerSchema)
+
+// Every auto rent, kept even when the server is removed: the rent limit and the bad-machine list use it.
+const autoRentLogSchema = new Schema({
+  vastId: Number,
+  machineId: Number,
+  failed: { type: Boolean, default: false },
+  reason: { type: String, default: '' },
+}, { timestamps: true })
+autoRentLogSchema.index({ createdAt: 1 }, { expireAfterSeconds: 7 * 86400 })
+export const AutoRentLog = model('AutoRentLog', autoRentLogSchema)
 
 /* ---------- settings (single document) ---------- */
 const settingsSchema = new Schema({

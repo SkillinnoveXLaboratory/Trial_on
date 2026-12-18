@@ -10,7 +10,7 @@
 //  • Heartbeat   – every tick tells each running worker when to stop itself, so a GPU is never left running
 //                  if this server sleeps or crashes (Render free tier sleeps after 15 min).
 import { config } from './config.js'
-import { Blob as BlobDoc, GpuServer, Job, Product } from './models.js'
+import { AutoRentLog, Blob as BlobDoc, GpuServer, Job, Product } from './models.js'
 import { addCredits, getSettings, refundGuestQuota } from './services.js'
 import { autoRentCandidates, autoRentQuery, rentBody, vast, vastConfigured } from './vast.js'
 import { loadGarmentImage } from './garments.js'
@@ -113,6 +113,7 @@ async function refresh(settings) {
   for (const srv of servers) {
     const i = byId.get(srv.vastId)
     if (!i) {
+      if (Date.now() - new Date(srv.createdAt || 0).getTime() < 3 * 60_000) continue // just rented: Vast may not list it yet
       Object.assign(srv, { lastStatus: 'destroyed', intendedStatus: '', healthy: false, publicIp: '', workerPort: 0 })
     } else {
       const port = i.ports?.[`${settings.gpu.workerPort}/tcp`]?.[0]?.HostPort
@@ -174,6 +175,8 @@ async function retire(s, reason) {
   try { await vast().destroy(s.vastId) } catch (e) { if (e.status !== 404) { state.lastError = e.message; return false } }
   Object.assign(s, { lastStatus: 'destroyed', intendedStatus: '', healthy: false, liveUrl: '', statusMsg: reason.slice(0, 300) })
   await GpuServer.updateOne({ _id: s._id }, { lastStatus: 'destroyed', intendedStatus: '', healthy: false, liveUrl: '', statusMsg: s.statusMsg })
+  await AutoRentLog.updateOne({ vastId: s.vastId }, { failed: true, reason: reason.slice(0, 300) })
+  state.lastError = `Replaced auto GPU #${s.vastId} (machine ${s.machineId || "?"}): ${reason}`.slice(0, 300)
   console.log(`[gpu] destroyed auto server #${s.vastId}: ${reason}`)
   return true
 }
@@ -182,18 +185,21 @@ async function retire(s, reason) {
 export async function autoRent(g, why = 'no GPU could start') {
   if (state.renting) return null
   if (!config.workerToken || config.workerToken.length < 24) { state.lastError = 'Auto-rent needs WORKER_TOKEN (24+ characters) on the server'; return null }
-  const recent = await GpuServer.countDocuments({ auto: true, createdAt: { $gt: new Date(Date.now() - 6 * 3600_000) } })
+  const since = new Date(Date.now() - 6 * 3600_000)
+  const recent = await AutoRentLog.countDocuments({ createdAt: { $gt: since } })
   if (recent >= AUTO_RENT_LIMIT) { state.lastError = `Auto-rent paused: ${AUTO_RENT_LIMIT} GPUs were rented in the last 6 hours. Check the GPU page.`; return null }
   state.renting = true
   try {
-    const offers = autoRentCandidates(await vast().searchOffers(autoRentQuery(g)), g)
+    const bad = new Set((await AutoRentLog.find({ failed: true, createdAt: { $gt: since } }).lean()).map(x => x.machineId).filter(Boolean))
+    const offers = autoRentCandidates(await vast().searchOffers(autoRentQuery(g)), g, bad)
     if (!offers.length) { state.lastError = `No ${g.gpuNames?.join(' / ') || 'GPU'} offer between $${g.minPricePerHour} and $${g.maxPricePerHour}/h right now`; return null }
     for (const offer of offers.slice(0, 3)) { // the cheapest may be taken a second before us
       const label = `drape-auto-${Date.now().toString(36)}`
       let vastId
       try { vastId = await vast().createInstance(offer.id, rentBody(g, label)) } catch (e) { state.lastError = e.message; continue }
+      await AutoRentLog.create({ vastId, machineId: offer.machineId })
       const srv = await GpuServer.create({
-        vastId, label, auto: true, gpuName: offer.gpuName, numGpus: offer.numGpus, gpuRamGb: offer.gpuRamGb, cpuRamGb: offer.cpuRamGb,
+        vastId, label, auto: true, machineId: offer.machineId, gpuName: offer.gpuName, numGpus: offer.numGpus, gpuRamGb: offer.gpuRamGb, cpuRamGb: offer.cpuRamGb,
         location: offer.location, pricePerHour: offer.pricePerHour, priority: 50, enabled: true,
         intendedStatus: 'running', lastStatus: 'loading', lastStartAt: new Date(),
       })
@@ -220,7 +226,7 @@ async function ensureOne(servers, why, g) {
     const stuck = st === 'starting' && s.lastStartAt && Date.now() - new Date(s.lastStartAt).getTime() > limit
     if (st === 'offline' || stuck) {
       s.failures = (s.failures || 0) + 1
-      s.statusMsg = stuck ? 'Did not become ready in time' : `Vast reports ${s.lastStatus}`
+      s.statusMsg = stuck ? 'Did not become ready in time' : `Vast reports ${s.lastStatus}${s.statusMsg ? ': ' + s.statusMsg : ''}`.slice(0, 300)
       await GpuServer.updateOne({ _id: s._id }, { failures: s.failures, statusMsg: s.statusMsg })
       if (s.auto && g?.autoRent) { await retire(s, s.statusMsg); continue }
       try { await stopServer(s, 'failover') } catch { /* already down */ }
