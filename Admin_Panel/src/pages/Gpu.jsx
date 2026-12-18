@@ -311,7 +311,7 @@ function OffersCard({ canRent, onRented }) {
       )}
       <Modal
         open={!!renting} title="Rent this GPU?" onClose={() => setRenting(null)}
-        footer={<><button type="button" className="btn-light" onClick={() => setRenting(null)}>Cancel</button><button type="button" className="btn-success" disabled={rent.isPending} onClick={() => rent.mutate({ offerId: renting.id, label: label.trim() || undefined })}>{rent.isPending && <i className="fa-solid fa-circle-notch fa-spin" />}Rent for {usd(renting?.pricePerHour)}/h</button></>}
+        footer={<><button type="button" className="btn-light" onClick={() => setRenting(null)}>Cancel</button><button type="button" className="btn-success" disabled={rent.isPending} onClick={() => rent.mutate({ offerId: renting.id, label: label.trim() || undefined, gpuName: renting.gpuName, gpuRamGb: renting.gpuRamGb, pricePerHour: renting.pricePerHour, location: renting.location })}>{rent.isPending && <i className="fa-solid fa-circle-notch fa-spin" />}Rent for {usd(renting?.pricePerHour)}/h</button></>}
       >
         {renting && (
           <div className="space-y-3 text-sm text-gray-600">

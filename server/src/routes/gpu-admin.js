@@ -92,11 +92,14 @@ r.post('/rent', async (req, res) => {
   const label = str(req.body?.label, 60) || `drape-gpu-${Date.now().toString(36)}`
   // re-check the offer is still free (the admin chose it from the list, which may show offers outside the saved rules)
   const offers = normaliseOffers(await vast().searchOffers({ ...offerQuery(s.gpu, { all: true }), id: { eq: offerId } }), s.gpu, { all: true })
-  const offer = offers.find(o => Number(o.id) === offerId)
-  if (!offer) throw httpError(409, 'Someone else just rented this offer. Refresh the list and pick another.')
-  if (offer.gpuRamGb < 24) throw httpError(400, `${offer.gpuName} has ${offer.gpuRamGb} GB of GPU memory. Live try-on needs 24 GB or more.`)
+  // Vast's search may not honour the id filter: if the offer is not found, rent anyway and let Vast refuse it if it is gone.
+  const offer = offers.find(o => Number(o.id) === offerId) || { gpuName: str(req.body?.gpuName, 40), gpuRamGb: Number(req.body?.gpuRamGb) || 0, numGpus: 1, pricePerHour: Number(req.body?.pricePerHour) || 0, location: str(req.body?.location, 80) }
+  if (offer.gpuRamGb && offer.gpuRamGb < 24) throw httpError(400, `${offer.gpuName} has ${offer.gpuRamGb} GB of GPU memory. Live try-on needs 24 GB or more.`)
   if (/V100|P100|P40|K80|T4\b|M60|Titan/i.test(offer.gpuName)) throw httpError(400, `${offer.gpuName} is too old for live try-on (no bf16 support). Pick an RTX 5090, RTX 4090 or newer.`)
-  const vastId = await vast().createInstance(offerId, rentBody(s.gpu, label))
+  let vastId
+  try { vastId = await vast().createInstance(offerId, rentBody(s.gpu, label)) } catch (e) {
+    throw httpError(409, `Vast.ai could not rent this offer (it may have just been taken): ${String(e.message).slice(0, 200)}. Refresh the list and pick another.`)
+  }
   const count = await GpuServer.countDocuments({ lastStatus: { $ne: 'destroyed' } })
   const srv = await GpuServer.create({
     vastId, label, gpuName: offer.gpuName, numGpus: offer.numGpus, gpuRamGb: offer.gpuRamGb, cpuRamGb: offer.cpuRamGb,
