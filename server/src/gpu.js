@@ -2,24 +2,31 @@
 //
 //  • Auto start  – a live try-on (or the app opening the live screen) starts the highest-priority enabled server.
 //                  If it fails or Vast reports it exited/offline, the next server in the pool is tried (failover).
-//  • Auto stop   – no request for `idleMinutes` (default 5) and outside working hours → stop.
+//  • Auto rent   – if no server in the pool can start (none yet, or the machine's GPU was taken while stopped),
+//                  the cheapest offer matching the GPU rules (default RTX 5090, $0.2–0.5/h) is rented. An
+//                  auto-rented server that fails is destroyed and replaced. At most 3 auto rents per 6 hours.
+//  • Auto stop   – no request for `idleMinutes` (default 2) and outside working hours → stop.
 //  • Working hours schedule and a master switch (auto / on / off) set from the Admin Panel.
 //  • Heartbeat   – every tick tells each running worker when to stop itself, so a GPU is never left running
 //                  if this server sleeps or crashes (Render free tier sleeps after 15 min).
 import { config } from './config.js'
 import { Blob as BlobDoc, GpuServer, Job, Product } from './models.js'
 import { addCredits, getSettings, refundGuestQuota } from './services.js'
-import { vast, vastConfigured } from './vast.js'
+import { autoRentCandidates, autoRentQuery, rentBody, vast, vastConfigured } from './vast.js'
 import { loadGarmentImage } from './garments.js'
 import { buildVideoPrompt, httpError } from './util.js'
 
 const DEAD = new Set(['exited', 'offline', 'unknown', 'destroyed'])
 const START_GRACE_MS = 3 * 60_000 // Vast may still report "exited" just after a start command
-const START_TIMEOUT_MS = 25 * 60_000 // first boot on a new machine installs WearAct + weights (~10 min)
+const START_TIMEOUT_MS = 25 * 60_000 // first boot on a new machine installs WearAct + weights (~15 min)
+const RESUME_TIMEOUT_MS = 8 * 60_000 // a server that was ready before loads in ~2.5 min; longer = its GPU is gone
+const LIVE_PING_MS = 60_000 // a live page pings every ~20 s; older = the customer left
+const AUTO_RENT_LIMIT = 3 // per 6 hours, so a bad market cannot rent machines in a loop
 const JOB_WAIT_MS = 30 * 60_000
 const JOB_RUN_MS = 15 * 60_000
 const WAKE_HOLD_MS = 3 * 60_000
-const BOOT_ETA_S = 210
+const BOOT_ETA_S = 180 // stopped server → model loaded
+const NEW_BOOT_ETA_S = 900 // freshly rented server: install + 23 GB of weights
 
 const state = {
   lastActivity: Date.now(),
@@ -30,6 +37,7 @@ const state = {
   timer: null,
   lastError: '',
   lastTickAt: 0,
+  renting: false,
 }
 
 /* ---------- worker HTTP (overridable in tests) ---------- */
@@ -121,7 +129,7 @@ async function refresh(settings) {
         location: i.geolocation || srv.location,
         pricePerHour: i.dph_total ?? srv.pricePerHour,
       })
-      if (srv.lastStatus !== 'running') srv.healthy = false
+      if (srv.lastStatus !== 'running') { srv.healthy = false; srv.liveUrl = '' }
     }
     await srv.save()
   }
@@ -138,11 +146,13 @@ async function heartbeat(srv, stopAfterSeconds) {
     })
     const j = await r.json().catch(() => ({}))
     srv.healthy = r.ok && j.ready === true
+    srv.liveUrl = /^https:\/\/[a-z0-9.-]+$/i.test(j.live_url || '') ? j.live_url : ''
+    if (j.active > 0) touch() // someone is streaming right now
   } catch {
     srv.healthy = false
   }
   if (srv.healthy) { srv.lastHealthyAt = new Date(); srv.failures = 0 }
-  await GpuServer.updateOne({ _id: srv._id }, { healthy: srv.healthy, lastHealthyAt: srv.lastHealthyAt, failures: srv.failures })
+  await GpuServer.updateOne({ _id: srv._id }, { healthy: srv.healthy, lastHealthyAt: srv.lastHealthyAt, failures: srv.failures, liveUrl: srv.liveUrl || '' })
 }
 
 export async function startServer(srv, why = 'manual') {
@@ -159,26 +169,66 @@ export async function stopServer(srv, why = 'manual') {
   console.log(`[gpu] stop #${srv.vastId} (${why})`)
 }
 
-// Make sure one enabled server is ready or starting; fail over to the next on errors.
-async function ensureOne(servers, why) {
-  const pool = servers
+// An auto-rented server that failed is not worth keeping (its disk still costs money): destroy it.
+async function retire(s, reason) {
+  try { await vast().destroy(s.vastId) } catch (e) { if (e.status !== 404) { state.lastError = e.message; return false } }
+  Object.assign(s, { lastStatus: 'destroyed', intendedStatus: '', healthy: false, liveUrl: '', statusMsg: reason.slice(0, 300) })
+  await GpuServer.updateOne({ _id: s._id }, { lastStatus: 'destroyed', intendedStatus: '', healthy: false, liveUrl: '', statusMsg: s.statusMsg })
+  console.log(`[gpu] destroyed auto server #${s.vastId}: ${reason}`)
+  return true
+}
+
+// Rent the cheapest offer matching the auto-rent rules and add it to the pool.
+export async function autoRent(g, why = 'no GPU could start') {
+  if (state.renting) return null
+  if (!config.workerToken || config.workerToken.length < 24) { state.lastError = 'Auto-rent needs WORKER_TOKEN (24+ characters) on the server'; return null }
+  const recent = await GpuServer.countDocuments({ auto: true, createdAt: { $gt: new Date(Date.now() - 6 * 3600_000) } })
+  if (recent >= AUTO_RENT_LIMIT) { state.lastError = `Auto-rent paused: ${AUTO_RENT_LIMIT} GPUs were rented in the last 6 hours. Check the GPU page.`; return null }
+  state.renting = true
+  try {
+    const offers = autoRentCandidates(await vast().searchOffers(autoRentQuery(g)), g)
+    if (!offers.length) { state.lastError = `No ${g.gpuNames?.join(' / ') || 'GPU'} offer between $${g.minPricePerHour} and $${g.maxPricePerHour}/h right now`; return null }
+    for (const offer of offers.slice(0, 3)) { // the cheapest may be taken a second before us
+      const label = `drape-auto-${Date.now().toString(36)}`
+      let vastId
+      try { vastId = await vast().createInstance(offer.id, rentBody(g, label)) } catch (e) { state.lastError = e.message; continue }
+      const srv = await GpuServer.create({
+        vastId, label, auto: true, gpuName: offer.gpuName, numGpus: offer.numGpus, gpuRamGb: offer.gpuRamGb, cpuRamGb: offer.cpuRamGb,
+        location: offer.location, pricePerHour: offer.pricePerHour, priority: 50, enabled: true,
+        intendedStatus: 'running', lastStatus: 'loading', lastStartAt: new Date(),
+      })
+      console.log(`[gpu] auto-rented #${vastId} ${offer.gpuName} $${offer.pricePerHour}/h ${offer.location} (${why})`)
+      state.lastError = ''
+      return srv
+    }
+    return null
+  } finally {
+    state.renting = false
+  }
+}
+
+// Make sure one enabled server is ready or starting; fail over to the next on errors, rent one if none can start.
+async function ensureOne(servers, why, g) {
+  let pool = servers
     .filter(s => s.enabled && s.lastStatus !== 'destroyed')
     .sort((a, b) => a.priority - b.priority || a.pricePerHour - b.pricePerHour)
-  if (!pool.length) { state.lastError = 'No enabled GPU server in the pool'; return }
 
   // Starting for too long, or Vast says it died: count a failure and move on.
   for (const s of pool) {
     const st = serverState(s)
-    const stuck = st === 'starting' && s.lastStartAt && Date.now() - new Date(s.lastStartAt).getTime() > START_TIMEOUT_MS
+    const limit = s.lastHealthyAt ? RESUME_TIMEOUT_MS : START_TIMEOUT_MS
+    const stuck = st === 'starting' && s.lastStartAt && Date.now() - new Date(s.lastStartAt).getTime() > limit
     if (st === 'offline' || stuck) {
       s.failures = (s.failures || 0) + 1
       s.statusMsg = stuck ? 'Did not become ready in time' : `Vast reports ${s.lastStatus}`
       await GpuServer.updateOne({ _id: s._id }, { failures: s.failures, statusMsg: s.statusMsg })
+      if (s.auto && g?.autoRent) { await retire(s, s.statusMsg); continue }
       try { await stopServer(s, 'failover') } catch { /* already down */ }
       s.intendedStatus = 'stopped'
     }
   }
-  if (pool.some(s => ['ready', 'busy', 'starting'].includes(serverState(s)))) return
+  pool = pool.filter(s => s.lastStatus !== 'destroyed')
+  if (state.renting || pool.some(s => ['ready', 'busy', 'starting'].includes(serverState(s)))) return
 
   const recentFail = s => (s.failures || 0) >= 2 && s.lastStartAt && Date.now() - new Date(s.lastStartAt).getTime() < 30 * 60_000
   const candidates = [...pool.filter(s => !recentFail(s)), ...pool.filter(recentFail)]
@@ -191,9 +241,30 @@ async function ensureOne(servers, why) {
       s.statusMsg = e.message.slice(0, 300)
       await GpuServer.updateOne({ _id: s._id }, { failures: s.failures, statusMsg: s.statusMsg })
       state.lastError = e.message
+      if (s.auto && g?.autoRent) await retire(s, `Could not start: ${e.message}`) // its GPU was taken while stopped
     }
   }
-  state.lastError = 'No GPU server could be started. Check the pool in the Admin Panel.'
+  if (g?.autoRent) {
+    if (await autoRent(g, why)) return
+  } else {
+    state.lastError = pool.length ? 'No GPU server could be started. Check the pool in the Admin Panel.' : 'No enabled GPU server in the pool'
+  }
+}
+
+// A ready server for a live session (healthy worker with a public tunnel).
+export async function liveServer() {
+  const servers = await GpuServer.find({ enabled: true, lastStatus: 'running', healthy: true, liveUrl: { $ne: '' } }).sort({ priority: 1 }).lean()
+  return servers[0] || null
+}
+
+// Live customers waiting for, or streaming on, a GPU (their page pinged in the last minute).
+async function liveDemand() {
+  const since = new Date(Date.now() - LIVE_PING_MS)
+  await Job.updateMany( // pages that went away: close their sessions
+    { kind: 'live', status: { $in: ['queued', 'processing'] }, lastPingAt: { $lt: new Date(Date.now() - 10 * 60_000) } },
+    [{ $set: { status: { $cond: [{ $eq: ['$status', 'processing'] }, 'done', 'failed'] }, finishedAt: '$$NOW', error: { $cond: [{ $eq: ['$status', 'processing'] }, '', 'Left before the GPU was ready'] } } }],
+  )
+  return Job.exists({ kind: 'live', status: { $in: ['queued', 'processing'] }, lastPingAt: { $gte: since } })
 }
 
 /* ---------- jobs ---------- */
@@ -266,22 +337,25 @@ export async function tick() {
     }
     pending = pending.filter(j => Date.now() - new Date(j.createdAt).getTime() <= JOB_WAIT_MS)
 
+    const live = await liveDemand()
+    if (live) touch()
     const usable = servers.filter(s => s.enabled && s.lastStatus !== 'destroyed')
-    if (!usable.length || !vastConfigured()) {
+    const canRent = g.autoRent && g.power !== 'off' && vastConfigured()
+    if ((!usable.length && !canRent) || !vastConfigured()) {
       for (const job of pending) await failJob(job, 'Live try-on is not available right now.')
       if (servers.length && vastConfigured() && Date.now() - state.lastRefresh > 60_000) await refresh(settings)
       return
     }
 
     const active = servers.some(s => s.intendedStatus === 'running' || s.lastStatus === 'running')
-    if (active || pending.length || Date.now() - state.wakeAt < WAKE_HOLD_MS || Date.now() - state.lastRefresh > 60_000) {
+    if (active || pending.length || live || Date.now() - state.wakeAt < WAKE_HOLD_MS || Date.now() - state.lastRefresh > 60_000) {
       servers = await refresh(settings)
     }
 
     const schedOn = inSchedule(g.schedule)
     const idleFor = Date.now() - state.lastActivity
     const idleLimit = g.idleMinutes * 60_000
-    const demand = pending.length > 0 || Date.now() - state.wakeAt < WAKE_HOLD_MS
+    const demand = pending.length > 0 || !!live || Date.now() - state.wakeAt < WAKE_HOLD_MS
     const forcedOn = g.power === 'on' || (g.power === 'auto' && schedOn)
     const shouldStart = g.power !== 'off' && (forcedOn || (demand && g.autoStart))
     const shouldKeep = shouldStart || (g.power === 'auto' && idleFor < idleLimit) || state.busy.size > 0
@@ -294,7 +368,7 @@ export async function tick() {
       for (const job of pending) await failJob(job, 'Live try-on is switched off right now.')
       pending = []
     } else if (shouldStart) {
-      await ensureOne(servers, forcedOn ? (g.power === 'on' ? 'switched on' : 'working hours') : 'customer request')
+      await ensureOne(servers, forcedOn ? (g.power === 'on' ? 'switched on' : 'working hours') : 'customer request', g)
     }
 
     // dispatch waiting jobs to free ready servers
@@ -343,17 +417,22 @@ export async function publicStatus() {
   const settings = await getSettings()
   const servers = await GpuServer.find({ enabled: true, lastStatus: { $ne: 'destroyed' } }).lean()
   const queue = await Job.countDocuments({ kind: 'video', status: { $in: ['queued', 'starting_gpu', 'processing'] } })
-  if (!servers.length || !vastConfigured()) return { state: 'unavailable', queue }
+  const canRent = settings.gpu.autoRent && vastConfigured()
+  if ((!servers.length && !canRent) || !vastConfigured()) return { state: 'unavailable', queue }
   if (settings.gpu.power === 'off') return { state: 'switched_off', queue }
+  if (state.renting) return { state: 'starting', queue, etaSeconds: NEW_BOOT_ETA_S }
   const states = servers.map(serverState)
   if (states.includes('ready')) return { state: 'ready', queue, etaSeconds: 0 }
   if (states.includes('busy')) return { state: 'busy', queue, etaSeconds: 40 * Math.max(1, queue) }
   if (states.includes('starting')) {
-    const latest = servers.filter(s => serverState(s) === 'starting').map(s => new Date(s.lastStartAt || Date.now()).getTime()).sort((a, b) => b - a)[0]
-    const elapsed = (Date.now() - latest) / 1000
-    return { state: 'starting', queue, etaSeconds: Math.max(20, Math.round(BOOT_ETA_S - elapsed)) }
+    const starting = servers.filter(s => serverState(s) === 'starting')
+      .map(s => ({ at: new Date(s.lastStartAt || Date.now()).getTime(), eta: s.lastHealthyAt ? BOOT_ETA_S : NEW_BOOT_ETA_S }))
+      .sort((a, b) => b.at - a.at)[0]
+    const elapsed = (Date.now() - starting.at) / 1000
+    return { state: 'starting', queue, etaSeconds: Math.max(20, Math.round(starting.eta - elapsed)) }
   }
-  return { state: 'off', queue, etaSeconds: BOOT_ETA_S }
+  // off: a stopped server resumes in ~3 min; with none left, a new one is rented (~15 min)
+  return { state: 'off', queue, etaSeconds: servers.some(s => s.lastHealthyAt) ? BOOT_ETA_S : NEW_BOOT_ETA_S }
 }
 
 export function managerInfo() {
@@ -363,9 +442,10 @@ export function managerInfo() {
     lastRefresh: state.lastRefresh ? new Date(state.lastRefresh) : null,
     busy: state.busy.size,
     lastError: state.lastError,
+    renting: state.renting,
     loopRunning: !!state.timer,
   }
 }
 export function busyJob(serverId) { return state.busy.get(String(serverId)) || null }
-export function _resetForTests() { state.busy.clear(); state.lastActivity = Date.now(); state.wakeAt = 0; state.lastRefresh = 0; state.lastError = '' }
+export function _resetForTests() { state.busy.clear(); state.lastActivity = Date.now(); state.wakeAt = 0; state.lastRefresh = 0; state.lastError = ''; state.renting = false }
 export function _setActivity(ms) { state.lastActivity = ms; state.wakeAt = Math.min(state.wakeAt, ms) }

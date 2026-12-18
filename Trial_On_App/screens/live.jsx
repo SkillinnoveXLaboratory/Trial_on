@@ -1,24 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ActivityIndicator, Animated, Easing, Pressable, ScrollView, StyleSheet, View } from 'react-native'
-import { CameraView, useCameraPermissions } from 'expo-camera'
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from 'react-native'
+import { useCameraPermissions } from 'expo-camera'
 import { Image } from 'expo-image'
 import { useVideoPlayer, VideoView } from 'expo-video'
+import { WebView } from 'react-native-webview'
 import * as Haptics from 'expo-haptics'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
-import { Camera, Check, CircleAlert, Download, Server, Share2, Shirt, Sparkles, SwitchCamera, Video, X } from 'lucide-react-native'
+import { Camera, Check, CircleAlert, Download, Server, Share2, Shirt, Sparkles, Video, X } from 'lucide-react-native'
 import { absUrl, garmentThumb, request } from '../lib/api'
 import { downloadToCache, saveToGallery, shareFile } from '../lib/media'
 import { duration } from '../lib/format'
 import { colors } from '../lib/theme'
 import { Btn, Header, IconBtn, T } from '../components/ui'
 
-const CLIP_SECONDS = 5
-
 const GPU_TEXT = {
   ready: ['Live server ready', 'ok'],
   busy: ['Live server busy, you are in the queue', 'amber'],
   starting: ['Starting GPU server…', 'amber'],
-  off: ['GPU server is off, it starts when you record', 'amber'],
+  off: ['GPU server is off, it starts when you open live try-on', 'amber'],
   switched_off: ['Live try-on is switched off right now', 'red'],
   unavailable: ['Live try-on is not available right now', 'red'],
 }
@@ -36,73 +35,39 @@ export function GpuBanner({ gpu, dark }) {
   )
 }
 
-/* ---------------- record a short clip ---------------- */
-export function LiveCamera({ garment, token, isOrg, unlimited, back, notify, onJob, onError, costs }) {
+/* ---------------- live stream (camera → GPU → try-on, in real time) ----------------
+   The server opens a live session, then the live page (API host, https) runs in a WebView:
+   it streams the camera to the GPU and shows the try-on. It messages back close / balance / errors. */
+export function LiveCamera({ garment, token, isOrg, unlimited, back, notify, onError, onBalance, costs }) {
   const insets = useSafeAreaInsets()
   const [perm, requestPerm] = useCameraPermissions()
-  const cam = useRef(null)
-  const [facing, setFacing] = useState('front')
-  const [ready, setReady] = useState(false)
-  const [gpu, setGpu] = useState(null)
-  const [phase, setPhase] = useState('idle') // idle | countdown | recording | uploading
-  const [count, setCount] = useState(3)
-  const progress = useRef(new Animated.Value(0)).current
+  const [session, setSession] = useState(null)
+  const [error, setError] = useState('')
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => { if (perm && !perm.granted && perm.canAskAgain) requestPerm() }, [perm, requestPerm])
 
-  // Wake the GPU as soon as this screen opens, so it boots while the customer gets ready.
   useEffect(() => {
+    if (!perm?.granted || !garment?._id) return undefined
     let alive = true
-    request('/api/gpu/wake', { method: 'POST', token }).then(g => alive && setGpu(g)).catch(() => {})
-    const id = setInterval(() => request('/api/gpu/status').then(g => alive && setGpu(g)).catch(() => {}), 6000)
-    return () => { alive = false; clearInterval(id) }
-  }, [token])
+    setSession(null)
+    setError('')
+    request('/api/live', { method: 'POST', token, body: { productId: garment._id } })
+      .then(out => { if (alive) setSession(out.session) })
+      .catch(e => { if (!alive) return; setError(e.message); notify(e.message); onError?.(e) })
+    return () => { alive = false }
+  }, [perm?.granted, garment?._id, token, attempt, notify, onError])
 
-  const upload = useCallback(async uri => {
-    setPhase('uploading')
-    try {
-      const form = new FormData()
-      form.append('productId', garment._id)
-      form.append('video', { uri, name: 'clip.mp4', type: 'video/mp4' })
-      const out = await request('/api/tryon/video', { method: 'POST', token, form, timeout: 180000 })
-      if (out.guest) {
-        const left = Math.max(0, out.guest.limit - out.guest.used)
-        notify(`${left} of ${out.guest.limit} free try-ons left today`)
-      }
-      onJob(out)
-    } catch (e) {
-      setPhase('idle')
-      notify(e.message)
-      onError?.(e)
-    }
-  }, [garment, token, onJob, notify, onError])
-
-  const record = useCallback(async () => {
-    if (!cam.current) return
-    setPhase('recording')
-    progress.setValue(0)
-    Animated.timing(progress, { toValue: 1, duration: CLIP_SECONDS * 1000, easing: Easing.linear, useNativeDriver: false }).start()
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {})
-    try {
-      const clip = await cam.current.recordAsync({ maxDuration: CLIP_SECONDS })
-      if (!clip?.uri) throw new Error('no clip')
-      await upload(clip.uri)
-    } catch {
-      setPhase('idle')
-      notify('Recording failed. Please try again.')
-    }
-  }, [progress, upload, notify])
-
-  useEffect(() => {
-    if (phase !== 'countdown') return undefined
-    if (count === 0) { record(); return undefined }
-    const t = setTimeout(() => setCount(c => c - 1), 800)
-    return () => clearTimeout(t)
-  }, [phase, count, record])
-
-  const start = () => { setCount(3); setPhase('countdown') }
-  const stop = () => cam.current?.stopRecording()
-  const blocked = gpu && (gpu.state === 'switched_off' || gpu.state === 'unavailable')
+  const onMessage = useCallback(ev => {
+    let m
+    try { m = JSON.parse(ev.nativeEvent.data) } catch { return }
+    if (m.type === 'close') back()
+    else if (m.type === 'again') setAttempt(a => a + 1)
+    else if (m.type === 'balance' && typeof m.balance === 'number') onBalance?.(m.balance)
+    else if (m.type === 'guest') notify(`${Math.max(0, m.limit - m.used)} of ${m.limit} free try-ons left today`)
+    else if (m.type === 'started') Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {})
+    else if (m.type === 'error' && m.code) onError?.({ code: m.code, message: m.message })
+  }, [back, onBalance, notify, onError])
 
   if (!perm) return <View style={st.black} />
   if (!perm.granted) {
@@ -110,63 +75,42 @@ export function LiveCamera({ garment, token, isOrg, unlimited, back, notify, onJ
       <View style={[st.black, { alignItems: 'center', justifyContent: 'center', padding: 34, gap: 12 }]}>
         <Camera size={30} color="#fff" />
         <T w={800} size={20} color="#fff">Camera access needed</T>
-        <T size={13} color="rgba(255,255,255,0.6)" style={{ textAlign: 'center' }}>Allow the camera to record a short try-on clip.</T>
+        <T size={13} color="rgba(255,255,255,0.6)" style={{ textAlign: 'center' }}>Allow the camera to see yourself in the outfit, live.</T>
         {perm.canAskAgain ? <Btn title="Allow camera" kind="light" onPress={requestPerm} style={{ alignSelf: 'stretch' }} /> : null}
         <Btn title="Close" kind="ghostLight" onPress={back} />
       </View>
     )
   }
-
+  if (!session) {
+    return (
+      <View style={[st.black, { alignItems: 'center', justifyContent: 'center', padding: 34, gap: 14 }]}>
+        <View style={[st.top, { top: insets.top + 10 }]}><IconBtn icon={X} onPress={back} label="Close" dark size={42} /></View>
+        {error ? <CircleAlert size={30} color={colors.red} /> : <ActivityIndicator color="#fff" size="large" />}
+        <T w={800} size={18} color="#fff" style={{ textAlign: 'center' }}>{error ? 'Could not start the live try-on' : 'Opening live try-on…'}</T>
+        <T size={13} color="rgba(255,255,255,0.6)" style={{ textAlign: 'center' }}>
+          {error || (!isOrg ? 'Free guest try-on' : unlimited ? 'Unlimited plan · no credits used' : costs ? `Uses ${costs.video} credits when the stream starts` : 'Uses credits when the stream starts')}
+        </T>
+        {error ? <Btn title="Try again" kind="light" onPress={() => setAttempt(a => a + 1)} style={{ alignSelf: 'stretch' }} /> : null}
+      </View>
+    )
+  }
   return (
     <View style={st.black}>
-      <CameraView ref={cam} style={StyleSheet.absoluteFill} facing={facing} mode="video" mute videoQuality="720p" mirror={facing === 'front'} onCameraReady={() => setReady(true)} />
-      <View style={[st.top, { top: insets.top + 10 }]}>
-        <IconBtn icon={X} onPress={back} label="Close" dark size={42} />
-        <View style={st.glassChip}>
-          <Image source={{ uri: garmentThumb(garment, 80) }} style={st.chipImg} />
-          <T w={700} size={12} color="#fff" numberOfLines={1} style={{ maxWidth: 150 }}>{garment?.name}</T>
-        </View>
-        <Pressable style={st.round42} disabled={phase !== 'idle'} onPress={() => { setFacing(f => (f === 'front' ? 'back' : 'front')); setReady(false) }} accessibilityLabel="Flip camera">
-          <SwitchCamera size={18} color="#fff" />
-        </Pressable>
-      </View>
-      <View style={{ position: 'absolute', left: 14, right: 14, top: insets.top + 62 }}><GpuBanner gpu={gpu} dark /></View>
-
-      {phase === 'countdown' ? <View style={st.center}><T w={800} size={96} color="#fff">{count || ''}</T></View> : null}
-      {phase === 'uploading' ? (
-        <View style={st.center}><ActivityIndicator color="#fff" size="large" /><T w={700} size={14} color="#fff" style={{ marginTop: 12 }}>Uploading your clip…</T></View>
-      ) : null}
-
-      <View style={[st.bottom, { paddingBottom: insets.bottom + 22 }]}>
-        <View style={st.hint}>
-          <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
-            <Video size={16} color={colors.lime} />
-            <T w={700} size={13} color="#fff" style={{ flex: 1 }}>
-              {phase === 'recording' ? 'Recording… turn slowly, move your arms' : blocked ? 'Live try-on is not available now' : `Stand back so your upper body is in view. We record ${CLIP_SECONDS} seconds.`}
-            </T>
-          </View>
-          {phase === 'recording' ? (
-            <View style={st.meter}><Animated.View style={[st.meterFill, { width: progress.interpolate({ inputRange: [0, 1], outputRange: ['0%', '100%'] }) }]} /></View>
-          ) : null}
-          <T size={10.5} color="rgba(255,255,255,0.5)" style={{ marginTop: 6 }}>
-            {!isOrg ? 'Free guest try-on · given back if it fails' : unlimited ? 'Unlimited plan · no credits used' : costs ? `Uses ${costs.video} credits · refunded if it fails` : 'Uses credits · refunded if it fails'}
-          </T>
-        </View>
-        {blocked ? (
-          <Btn title="Back" kind="light" onPress={back} />
-        ) : (
-          <View style={{ alignItems: 'center' }}>
-            <Pressable
-              style={[st.rec, (!ready || phase === 'uploading' || phase === 'countdown') && { opacity: 0.4 }]}
-              disabled={!ready || phase === 'uploading' || phase === 'countdown'}
-              onPress={phase === 'recording' ? stop : start}
-              accessibilityLabel={phase === 'recording' ? 'Stop recording' : 'Start recording'}
-            >
-              <View style={[st.recIn, phase === 'recording' && st.recStop]} />
-            </Pressable>
-          </View>
-        )}
-      </View>
+      <WebView
+        key={session.id}
+        source={{ uri: absUrl(session.path) }}
+        style={st.black}
+        originWhitelist={['https://*', 'http://*']}
+        javaScriptEnabled
+        domStorageEnabled
+        allowsInlineMediaPlayback
+        mediaPlaybackRequiresUserAction={false}
+        mediaCapturePermissionGrantType="grant"
+        allowsFullscreenVideo={false}
+        setSupportMultipleWindows={false}
+        onMessage={onMessage}
+        onError={() => { setSession(null); setError("Can't reach the live server. Check your internet connection.") }}
+      />
     </View>
   )
 }

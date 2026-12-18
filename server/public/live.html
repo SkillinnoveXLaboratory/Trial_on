@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="robots" content="noindex">
+<title>Drape · Live try-on</title>
+<style>
+  :root { --ink: #0b0b0f; --lime: #c8f169; --red: #e5484d; --glass: rgba(20, 20, 24, .55); --line: rgba(255, 255, 255, .12); }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; background: #000; color: #fff; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; -webkit-user-select: none; user-select: none; }
+  #out, #cam { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #out { z-index: 1; opacity: 0; transition: opacity .4s; }
+  #out.on { opacity: 1; }
+  #cam { z-index: 0; }
+  .mirror { transform: scaleX(-1); }
+  #pip { position: fixed; right: 14px; bottom: calc(150px + env(safe-area-inset-bottom)); width: 92px; height: 160px; object-fit: cover; border-radius: 14px; border: 1px solid var(--line); z-index: 3; display: none; background: #111; }
+  .top { position: fixed; left: 14px; right: 14px; top: calc(12px + env(safe-area-inset-top)); display: flex; gap: 8px; align-items: center; justify-content: space-between; z-index: 5; }
+  .btn { width: 42px; height: 42px; border-radius: 21px; background: var(--glass); border: 1px solid var(--line); color: #fff; display: grid; place-items: center; font-size: 18px; cursor: pointer; }
+  .chip { display: flex; align-items: center; gap: 8px; height: 42px; padding: 0 14px 0 5px; border-radius: 99px; background: var(--glass); border: 1px solid var(--line); max-width: 60vw; }
+  .chip img { width: 32px; height: 32px; border-radius: 16px; object-fit: cover; background: #222; }
+  .chip span { font-weight: 700; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .badge { position: fixed; left: 14px; top: calc(64px + env(safe-area-inset-top)); z-index: 5; display: none; gap: 6px; align-items: center; padding: 6px 10px; border-radius: 99px; background: var(--ink); color: var(--lime); font-weight: 700; font-size: 11px; }
+  .badge i { width: 7px; height: 7px; border-radius: 4px; background: var(--red); animation: blink 1.2s infinite; }
+  .panel { position: fixed; left: 0; right: 0; bottom: 0; z-index: 5; padding: 26px 18px calc(22px + env(safe-area-inset-bottom)); background: linear-gradient(transparent, rgba(0, 0, 0, .55)); }
+  .card { background: var(--glass); border: 1px solid var(--line); border-radius: 18px; padding: 14px; display: flex; gap: 12px; align-items: center; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+  .card b { display: block; font-size: 14px; }
+  .card small { display: block; color: rgba(255, 255, 255, .6); font-size: 12px; margin-top: 2px; }
+  .spin { width: 22px; height: 22px; flex: none; border-radius: 50%; border: 3px solid rgba(255, 255, 255, .2); border-top-color: var(--lime); animation: rot 1s linear infinite; }
+  .dot { width: 10px; height: 10px; flex: none; border-radius: 5px; background: var(--lime); }
+  .bar { height: 4px; border-radius: 4px; background: rgba(255, 255, 255, .15); margin-top: 10px; overflow: hidden; }
+  .bar div { height: 100%; width: 0; background: var(--lime); transition: width 1s linear; }
+  .actions { display: flex; gap: 10px; margin-top: 12px; }
+  .actions button { flex: 1; height: 48px; border-radius: 16px; border: 0; font-weight: 800; font-size: 14px; background: #fff; color: var(--ink); }
+  .actions button.ghost { background: transparent; color: #fff; border: 1.5px solid var(--line); }
+  .hidden { display: none !important; }
+  @keyframes rot { to { transform: rotate(360deg); } }
+  @keyframes blink { 50% { opacity: .2; } }
+</style>
+</head>
+<body>
+<video id="cam" class="mirror" playsinline muted autoplay></video>
+<canvas id="out" class="mirror" width="480" height="832"></canvas>
+<video id="pip" class="mirror" playsinline muted autoplay></video>
+
+<div class="top">
+  <button class="btn" id="close" aria-label="Close">✕</button>
+  <div class="chip"><img id="gimg" alt=""><span id="gname">Live try-on</span></div>
+  <button class="btn" id="flip" aria-label="Flip camera">⟲</button>
+</div>
+<div class="badge" id="badge"><i></i><span id="left">LIVE</span></div>
+
+<div class="panel">
+  <div class="card" id="card">
+    <div class="spin" id="icon"></div>
+    <div style="flex:1;min-width:0"><b id="title">Getting ready…</b><small id="sub">Checking the live server</small>
+      <div class="bar hidden" id="bar"><div id="barFill"></div></div></div>
+  </div>
+  <div class="actions hidden" id="actions"><button class="ghost" id="done">Close</button><button id="again">Try again</button></div>
+</div>
+
+<canvas id="enc" width="480" height="832" class="hidden"></canvas>
+<script>
+(() => {
+  'use strict'
+  const W = 480, H = 832, FPS = 30
+  const q = new URLSearchParams(location.hash.slice(1))
+  const SID = q.get('s') || '', KEY = q.get('k') || ''
+  const api = (p, opt = {}) => fetch(`/api/live/${SID}${p}${p.includes('?') ? '&' : '?'}k=${encodeURIComponent(KEY)}`, { cache: 'no-store', ...opt })
+    .then(async r => { const j = await r.json().catch(() => ({})); if (!r.ok) throw Object.assign(new Error(j.error || `Error ${r.status}`), { status: r.status, code: j.code }); return j })
+  const $ = id => document.getElementById(id)
+  const cam = $('cam'), pip = $('pip'), out = $('out'), enc = $('enc')
+  const octx = out.getContext('2d'), ectx = enc.getContext('2d')
+  const post = m => { try { window.ReactNativeWebView?.postMessage(JSON.stringify(m)) } catch (_) {} }
+
+  let facing = 'user', stream = null, ws = null, sending = false, inflight = 0, pendingOut = false
+  let prompt = '', refImage = '', endsAt = 0, phase = 'wait', closed = false, retries = 0, minutes = 5
+
+  function show(title, sub = '', { spin = true, actions = false, bar = null } = {}) {
+    $('title').textContent = title
+    $('sub').textContent = sub
+    $('icon').className = spin ? 'spin' : 'dot'
+    $('actions').classList.toggle('hidden', !actions)
+    $('bar').classList.toggle('hidden', bar === null)
+    if (bar !== null) $('barFill').style.width = `${Math.round(bar * 100)}%`
+  }
+  const fmt = s => { s = Math.max(0, Math.round(s)); return s >= 60 ? `${Math.floor(s / 60)} min ${s % 60 ? `${s % 60} s` : ''}`.trim() : `${s} s` }
+  const fail = (title, sub, extra = {}) => { phase = 'ended'; stopStream(); show(title, sub, { spin: false, actions: true }); post({ type: 'error', message: sub || title, ...extra }) }
+
+  /* ---------- camera ---------- */
+  async function openCamera() {
+    if (stream) stream.getTracks().forEach(t => t.stop())
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } })
+    cam.srcObject = pip.srcObject = stream
+    const m = facing === 'user'
+    for (const el of [cam, pip, out]) el.classList.toggle('mirror', m)
+  }
+
+  // Draw the camera into the 480x832 portrait frame the model expects (centre crop, like object-fit: cover).
+  function drawFrame() {
+    const vw = cam.videoWidth, vh = cam.videoHeight
+    if (!vw || !vh) return false
+    const s = Math.max(W / vw, H / vh), dw = vw * s, dh = vh * s
+    ectx.drawImage(cam, (W - dw) / 2, (H - dh) / 2, dw, dh)
+    return true
+  }
+  function sendLoop() {
+    if (!sending) return
+    setTimeout(sendLoop, 1000 / FPS)
+    if (!ws || ws.readyState !== 1 || inflight > 1 || ws.bufferedAmount > 400000 || !drawFrame()) return
+    inflight++
+    enc.toBlob(b => { inflight--; if (b && sending && ws && ws.readyState === 1) ws.send(b) }, 'image/jpeg', 0.85)
+  }
+
+  /* ---------- GPU stream ---------- */
+  function stopStream() {
+    sending = false
+    if (ws) { try { ws.close() } catch (_) {} ws = null }
+  }
+  async function connect() {
+    phase = 'connecting'
+    show('Connecting to the GPU…', 'Almost there')
+    let start
+    try { start = await api('/start', { method: 'POST' }) } catch (e) {
+      if (e.code === 'GPU_NOT_READY') { phase = 'wait'; return setTimeout(poll, 3000) }
+      return fail('Could not start the live try-on', e.message, { code: e.code })
+    }
+    if (start.balance !== undefined) post({ type: 'balance', balance: start.balance })
+    if (start.guest) post({ type: 'guest', ...start.guest })
+    prompt = start.prompt
+    endsAt = new Date(start.endsAt).getTime()
+    ws = new WebSocket(start.ws)
+    ws.binaryType = 'blob'
+    ws.onmessage = ev => typeof ev.data === 'string' ? onJson(JSON.parse(ev.data)) : onFrame(ev.data)
+    ws.onclose = () => {
+      const wasLive = phase === 'live' || phase === 'queue' || phase === 'connecting'
+      sending = false
+      ws = null
+      if (closed || phase === 'ended') return
+      if (Date.now() >= endsAt) return finish()
+      if (wasLive && retries++ < 3) { show('Reconnecting…', 'The connection dropped'); setTimeout(connect, 1500) }
+      else fail('Connection lost', 'The live server stopped answering. Please try again.')
+    }
+  }
+  function onJson(m) {
+    switch (m.type) {
+      case 'queue_position':
+        phase = 'queue'
+        show('Someone else is trying on', `You are next in line${m.position > 1 ? ` (${m.position} ahead)` : ''}`)
+        break
+      case 'session_granted':
+        ws.send(JSON.stringify({ type: 'start', source: 'camera', prompt, ref_image: refImage, fps: FPS, width: W, height: H, input_codec: 'mjpeg', output_codec: 'mjpeg', output_quality: 80 }))
+        break
+      case 'started':
+        phase = 'live'
+        retries = 0
+        sending = true
+        sendLoop()
+        show('Stand back so your upper body is in view', 'Your try-on appears in a moment', { spin: true })
+        post({ type: 'started' })
+        break
+      case 'waiting_face': case 'no_person':
+        show('Step into view', 'Face the camera with your upper body visible')
+        break
+      case 'session_timeout':
+        finish()
+        break
+      case 'error': case 'garment_change_rejected': case 'ingest_rejected':
+        if (phase !== 'live') fail('The live try-on stopped', m.message || 'Please try again.')
+        break
+    }
+  }
+  function onFrame(blob) {
+    if (pendingOut) return // drop a frame rather than fall behind
+    pendingOut = true
+    createImageBitmap(blob).then(bmp => {
+      octx.drawImage(bmp, 0, 0, W, H)
+      bmp.close?.()
+      if (!out.classList.contains('on')) {
+        out.classList.add('on')
+        pip.style.display = 'block'
+        $('badge').style.display = 'flex'
+      }
+      pendingOut = false
+    }, () => { pendingOut = false })
+  }
+  function finish() {
+    phase = 'ended'
+    stopStream()
+    api('/end', { method: 'POST' }).catch(() => {})
+    out.classList.remove('on')
+    pip.style.display = 'none'
+    $('badge').style.display = 'none'
+    show('Your live try-on has ended', 'Start another from the app.', { spin: false, actions: true })
+    post({ type: 'ended' })
+  }
+
+  /* ---------- waiting for the GPU ---------- */
+  let started = Date.now(), firstEta = 0
+  async function poll() {
+    if (closed || phase !== 'wait') return
+    let st
+    try { st = await api('') } catch (e) {
+      if (e.status === 404) return fail('This try-on link has expired', 'Start a new live try-on from the app.')
+      show('Checking the live server…', 'Retrying', { spin: true }); return setTimeout(poll, 4000)
+    }
+    minutes = st.minutes || minutes
+    if (st.status === 'processing' && st.endsAt) return connect() // reopened page: rejoin the running session
+    if (st.status !== 'queued') return finish()
+    if (st.ready) return connect()
+    const g = st.gpu || {}
+    if (g.state === 'switched_off' || g.state === 'unavailable') return fail('Live try-on is not available right now', 'Please try again during shop hours.', { code: 'GPU_UNAVAILABLE' })
+    const eta = g.etaSeconds || 180
+    if (!firstEta) firstEta = eta + (Date.now() - started) / 1000
+    const done = Math.min(0.97, (Date.now() - started) / 1000 / firstEta)
+    show(g.state === 'starting' || g.state === 'off' ? 'Starting the GPU…' : 'Waiting for the GPU…',
+      eta > 400 ? `Setting up a new GPU, about ${fmt(eta)}. This happens rarely.` : `About ${fmt(eta)}. The first try-on after a break takes longest.`, { bar: done })
+    setTimeout(poll, 3000)
+  }
+
+  /* ---------- timer + keep-alive ---------- */
+  setInterval(() => {
+    if (phase === 'live' && endsAt) {
+      const left = (endsAt - Date.now()) / 1000
+      $('left').textContent = `LIVE · ${fmt(left)} left`
+      if (left <= 0) finish()
+    }
+  }, 1000)
+  setInterval(() => { if (phase === 'live' || phase === 'queue' || phase === 'connecting') api('').catch(() => {}) }, 15000)
+
+  /* ---------- buttons ---------- */
+  function close() {
+    closed = true
+    stopStream()
+    if (stream) stream.getTracks().forEach(t => t.stop())
+    if (phase !== 'ended') navigator.sendBeacon?.(`/api/live/${SID}/end?k=${encodeURIComponent(KEY)}`)
+    post({ type: 'close' })
+  }
+  $('close').onclick = close
+  $('done').onclick = close
+  $('again').onclick = () => post({ type: 'again' })
+  $('flip').onclick = async () => { facing = facing === 'user' ? 'environment' : 'user'; try { await openCamera() } catch (_) {} }
+  window.addEventListener('pagehide', () => { if (!closed && phase !== 'ended') navigator.sendBeacon?.(`/api/live/${SID}/end?k=${encodeURIComponent(KEY)}`) })
+
+  /* ---------- boot ---------- */
+  async function boot() {
+    if (!SID || !KEY) return fail('This try-on link is not valid', 'Start a live try-on from the app.')
+    if (!navigator.mediaDevices?.getUserMedia) return fail('Camera not supported here', 'Open the try-on from the Drape app.')
+    try { await openCamera() } catch (_) { return fail('Camera access needed', 'Allow the camera for Drape, then try again.', { code: 'CAMERA' }) }
+    try {
+      const st = await api('')
+      $('gname').textContent = st.product?.name || 'Live try-on'
+      const img = await fetch(`/api/live/${SID}/garment?k=${encodeURIComponent(KEY)}`)
+      if (!img.ok) throw new Error('garment')
+      const blob = await img.blob()
+      $('gimg').src = URL.createObjectURL(blob)
+      refImage = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(blob) })
+    } catch (e) {
+      return fail(e.status === 404 ? 'This try-on link has expired' : 'Could not load the garment', 'Start a new live try-on from the app.')
+    }
+    poll()
+  }
+  boot()
+})()
+</script>
+</body>
+</html>

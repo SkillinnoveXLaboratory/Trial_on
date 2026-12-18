@@ -3,13 +3,14 @@
 import mongoose from 'mongoose'
 import { assertConfig, config } from './src/config.js'
 import { createApp, seedDemoCatalogue } from './src/app.js'
-import { getSettings } from './src/services.js'
+import { getSettings, migrateSettings } from './src/services.js'
 import { startGpuLoop, stopGpuLoop } from './src/gpu.js'
 import { vastConfigured } from './src/vast.js'
 
 assertConfig()
 mongoose.set('strictQuery', true)
 await mongoose.connect(config.mongoUri, { serverSelectionTimeoutMS: 15000 })
+if (await migrateSettings()) console.log('Settings moved to the live RTX 5090 GPU profile')
 await getSettings({ fresh: true })
 const seeded = await seedDemoCatalogue()
 if (seeded) console.log(`Seeded ${seeded} demo garments for guest mode`)

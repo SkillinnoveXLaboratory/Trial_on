@@ -67,7 +67,7 @@ const transactionSchema = new Schema({
   org: ref('User', { required: true, index: true }),
   delta: { type: Number, required: true },
   balanceAfter: { type: Number, required: true },
-  kind: { type: String, enum: ['topup', 'adjust', 'welcome', 'tryon_photo', 'tryon_video', 'refund'], required: true, index: true },
+  kind: { type: String, enum: ['topup', 'adjust', 'welcome', 'tryon_photo', 'tryon_video', 'tryon_live', 'refund'], required: true, index: true },
   ref: { type: String, default: '' },
   by: ref('User'),
   note: { type: String, maxlength: 300, default: '' },
@@ -79,7 +79,7 @@ export const Transaction = model('Transaction', transactionSchema)
 const jobSchema = new Schema({
   org: ref('User', { default: null, index: true }),
   guestId: { type: String, default: '' },
-  kind: { type: String, enum: ['photo', 'video'], required: true },
+  kind: { type: String, enum: ['photo', 'video', 'live'], required: true }, // live = streamed try-on session
   product: ref('Product'),
   productName: { type: String, default: '' },
   status: { type: String, enum: ['queued', 'starting_gpu', 'processing', 'done', 'failed'], default: 'queued', index: true },
@@ -94,8 +94,12 @@ const jobSchema = new Schema({
   startedAt: Date,
   finishedAt: Date,
   ms: Number,
+  // live sessions: the live page proves it owns the session with a random key (only its hash is stored)
+  liveKeyHash: { type: String, default: '', select: false },
+  lastPingAt: Date,
 }, { timestamps: true })
 jobSchema.index({ createdAt: -1 })
+jobSchema.index({ kind: 1, status: 1, lastPingAt: -1 })
 export const Job = model('Job', jobSchema)
 
 // short-lived binary data (uploaded clips, generated videos). Deleted automatically after 24 h.
@@ -129,6 +133,8 @@ const gpuServerSchema = new Schema({
   lastStartAt: Date,
   lastStopAt: Date,
   failures: { type: Number, default: 0 },
+  auto: { type: Boolean, default: false }, // rented by the auto-rent rule; destroyed and replaced when it fails
+  liveUrl: { type: String, default: '' }, // https tunnel to the worker, reported by its heartbeat
   createdBy: ref('User'),
 }, { timestamps: true })
 export const GpuServer = model('GpuServer', gpuServerSchema)
@@ -141,10 +147,11 @@ const settingsSchema = new Schema({
   guestDailyLimit: { type: Number, default: 5, min: 0 },
   guestEnabled: { type: Boolean, default: true },
   maxVideoSeconds: { type: Number, default: 6, min: 2, max: 15 },
+  liveMinutes: { type: Number, default: 5, min: 1, max: 60 }, // length of one paid live try-on session
   gpu: {
     power: { type: String, enum: ['auto', 'on', 'off'], default: 'auto' }, // master switch
     autoStart: { type: Boolean, default: true },
-    idleMinutes: { type: Number, default: 5, min: 1, max: 240 },
+    idleMinutes: { type: Number, default: 2, min: 1, max: 240 },
     schedule: {
       enabled: { type: Boolean, default: false },
       days: { type: [Number], default: [1, 2, 3, 4, 5, 6] }, // 0 = Sunday
@@ -152,10 +159,16 @@ const settingsSchema = new Schema({
       end: { type: String, default: '21:00' },
       timezone: { type: String, default: 'Asia/Kolkata' },
     },
-    maxPricePerHour: { type: Number, default: 0.8 },
-    minGpuRamGb: { type: Number, default: 24 },
-    minCpuRamGb: { type: Number, default: 64 },
-    minReliability: { type: Number, default: 0.99 },
+    // Auto-rent: when no GPU in the pool can start, rent the cheapest offer that matches these rules.
+    // Defaults = the tested live setup (1x RTX 5090, 32 GB VRAM, 31 GB RAM: about 22-28 FPS at 480p).
+    autoRent: { type: Boolean, default: true },
+    gpuNames: { type: [String], default: ['RTX 5090'] }, // empty = any GPU that meets the memory rules
+    minPricePerHour: { type: Number, default: 0.2 },
+    maxPricePerHour: { type: Number, default: 0.5 },
+    minGpuRamGb: { type: Number, default: 30 },
+    minCpuRamGb: { type: Number, default: 30 },
+    minReliability: { type: Number, default: 0.98 },
+    profileVersion: { type: Number, default: 2 }, // 2 = live 5090 defaults applied (see migrateSettings)
     minCuda: { type: Number, default: 12.8 },
     excludeCountries: { type: [String], default: ['CN', 'HK'] },
     diskGb: { type: Number, default: 60 },

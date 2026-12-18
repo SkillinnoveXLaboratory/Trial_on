@@ -361,10 +361,18 @@ r.put('/settings', async (req, res) => {
   n('welcomeCredits', 0, 100000, 'Welcome credits')
   n('guestDailyLimit', 0, 1000, 'Guest daily limit')
   n('maxVideoSeconds', 2, 15, 'Max clip length')
+  n('liveMinutes', 1, 60, 'Live session length')
   if (b.guestEnabled !== undefined) set.guestEnabled = !!b.guestEnabled
 
   const g = b.gpu || {}
   if (g.autoStart !== undefined) set['gpu.autoStart'] = !!g.autoStart
+  if (g.autoRent !== undefined) set['gpu.autoRent'] = !!g.autoRent
+  if (g.gpuNames !== undefined) {
+    const list = (Array.isArray(g.gpuNames) ? g.gpuNames : String(g.gpuNames).split(','))
+      .map(s => String(s).trim().replace(/\s+/g, ' ')).filter(Boolean)
+    if (list.length > 10 || list.some(x => !/^[A-Za-z0-9 ._-]{2,40}$/.test(x))) throw httpError(400, 'GPU models must be names like RTX 5090, RTX 4090')
+    set['gpu.gpuNames'] = [...new Set(list)]
+  }
   if (g.idleMinutes !== undefined) set['gpu.idleMinutes'] = intIn(g.idleMinutes, 1, 240, 'Auto-stop minutes')
   if (g.power !== undefined) {
     if (!['auto', 'on', 'off'].includes(g.power)) throw httpError(400, 'Power must be auto, on or off')
@@ -391,6 +399,13 @@ r.put('/settings', async (req, res) => {
     set[`gpu.${k}`] = v
   }
   f('maxPricePerHour', 0.05, 20, 'Max price per hour')
+  f('minPricePerHour', 0, 20, 'Min price per hour')
+  if (g.minPricePerHour !== undefined || g.maxPricePerHour !== undefined) {
+    const cur = (await getSettings({ fresh: true })).gpu
+    const lo = set['gpu.minPricePerHour'] ?? cur.minPricePerHour ?? 0
+    const hi = set['gpu.maxPricePerHour'] ?? cur.maxPricePerHour
+    if (lo > hi) throw httpError(400, 'Min price must not be above max price')
+  }
   f('minGpuRamGb', 16, 200, 'Min GPU memory')
   f('minCpuRamGb', 16, 1024, 'Min system RAM')
   f('minReliability', 0.8, 1, 'Min reliability')

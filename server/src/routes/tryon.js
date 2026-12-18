@@ -26,7 +26,7 @@ function checkResultToken(jobId, t) {
   return a.length === b.length && crypto.timingSafeEqual(a, b)
 }
 
-async function productFor(req, productId) {
+export async function productFor(req, productId) {
   if (!isId(productId)) throw httpError(400, 'Please choose a garment')
   const filter = req.user ? { _id: productId, org: req.user._id } : { _id: productId, org: null }
   const p = await Product.findOne({ ...filter, status: 'active' }).lean()

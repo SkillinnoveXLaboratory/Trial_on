@@ -15,6 +15,22 @@ export async function getSettings({ fresh = false } = {}) {
 }
 export function clearSettingsCache() { cached = null }
 
+// One-time move of a stored settings document to the live RTX 5090 profile (auto-rent, $0.2-0.5/h,
+// 2-minute auto-stop). Reads the raw document: Mongoose would fill in the new default and hide the gap.
+export async function migrateSettings() {
+  const raw = await Settings.collection.findOne({ _id: 'global' })
+  if (!raw || (raw.gpu?.profileVersion || 0) >= 2) return false
+  await Settings.updateOne({ _id: 'global' }, {
+    $set: {
+      'gpu.autoRent': true, 'gpu.gpuNames': ['RTX 5090'], 'gpu.minPricePerHour': 0.2, 'gpu.maxPricePerHour': 0.5,
+      'gpu.minGpuRamGb': 30, 'gpu.minCpuRamGb': 30, 'gpu.minReliability': 0.98, 'gpu.idleMinutes': 2,
+      'gpu.profileVersion': 2, liveMinutes: raw.liveMinutes || 5,
+    },
+  })
+  clearSettingsCache()
+  return true
+}
+
 /* ---------- credits (atomic; never goes below zero) ---------- */
 export async function debitCredits(orgId, cost, kind, ref = '') {
   if (!cost) return { balance: (await User.findById(orgId).select('credits').lean())?.credits ?? 0 }

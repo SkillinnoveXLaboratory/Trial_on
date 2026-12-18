@@ -1,66 +1,59 @@
 """
-Drape GPU worker: runs WearAct live video try-on on a Vast.ai GPU.
+Drape GPU worker (live mode): the control process that sits next to the WearAct live studio.
 
-Endpoints (all but /health need header  X-Worker-Token: $WORKER_TOKEN):
-  GET  /health      -> {"ok", "ready", "loading", "busy", "error"}
-  POST /heartbeat   {"stop_after_seconds": int} -> {"ready", "busy"}
-       The Drape server calls this every ~15 s. If it stops calling (server asleep or crashed) and
-       the GPU is idle past the deadline, the worker stops its own Vast instance so no money is wasted.
-  POST /tryon       multipart: video (file), garment (file), prompt, garment_key, max_seconds -> video/mp4
+The studio (WearAct's real-time web server, started by live_demo.sh) does the try-on on
+127.0.0.1:7997. This worker:
+  * opens an HTTPS tunnel (Cloudflare quick tunnel, no account needed) to itself, so phones can
+    stream to the GPU over https/wss (cameras only work on secure pages);
+  * proxies /ws to the studio, but only for sessions the Drape server signed (token in the URL),
+    so the studio itself is never exposed;
+  * reports readiness and the public tunnel URL to the Drape server's heartbeat;
+  * stops its own Vast instance if the Drape server goes silent and nobody is streaming.
 
-Notes
-  * Low-VRAM mode: the T5 text encoder (~11 GB) runs on the CPU, so 24 GB GPUs work.
-  * Prompt embeddings are cached per garment on disk, so a garment's 1-3 min T5 cost is paid once.
-  * One try-on at a time (GPU lock). A second request gets 409 and the server retries.
+Endpoints (on WORKER_PORT, reachable on the Vast public port and through the tunnel):
+  GET  /health                -> {"ok", "ready", "loading", "active", "error"}
+  POST /heartbeat             header X-Worker-Token; body {"stop_after_seconds": int}
+                              -> {"ready", "loading", "active", "live_url", "error"}
+  WS   /ws?t=<sid>.<exp>.<sig> sig = base64url(HMAC-SHA256(WORKER_TOKEN, "<sid>.<exp>"))
+                              -> the studio's /ws, closed when <exp> (unix seconds) passes
 """
 from __future__ import annotations
 
+import asyncio
+import base64
 import hashlib
 import hmac
-import io
 import json
 import os
+import re
+import subprocess
 import sys
-import tempfile
 import threading
 import time
-import traceback
 import urllib.request
-from pathlib import Path
 
-import numpy as np
-import torch
 import uvicorn
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import JSONResponse, Response
-from PIL import Image
+import websockets
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 
-WEARACT_DIR = Path(os.environ.get("WEARACT_DIR", "/workspace/WearAct"))
-WEIGHTS = WEARACT_DIR / "weights"
-CACHE_DIR = Path(os.environ.get("DRAPE_CACHE", "/workspace/drape_cache"))
 PORT = int(os.environ.get("WORKER_PORT", "8000"))
 TOKEN = os.environ.get("WORKER_TOKEN", "")
-TARGET_FPS = float(os.environ.get("TARGET_FPS", "16"))
-MAX_SECONDS_CAP = float(os.environ.get("MAX_SECONDS_CAP", "10"))
 IDLE_STOP_MINUTES = float(os.environ.get("IDLE_STOP_MINUTES", "15"))
-DEVICE = os.environ.get("DEVICE", "cuda:0")
-
-sys.path.insert(0, str(WEARACT_DIR / "inference"))
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+STUDIO = os.environ.get("STUDIO_URL", "http://127.0.0.1:7997")
+CLOUDFLARED = os.environ.get("CLOUDFLARED", "/root/drape/cloudflared")
+TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 
 app = FastAPI(title="drape-gpu-worker", docs_url=None, redoc_url=None, openapi_url=None)
 
 state = {
-    "pipe": None,
-    "loading": True,
-    "error": "",
-    "busy": False,
+    "studio_loaded": False,  # WearAct model loaded and answering
+    "live_url": "",  # public https URL of this worker (tunnel)
+    "tunnel_ok": False,  # the tunnel reaches us from outside
+    "active": 0,  # open customer streams
+    "last_stream_end": time.time(),
     "deadline": time.time() + IDLE_STOP_MINUTES * 60,  # until the first heartbeat arrives
-    "last_job_end": time.time(),
-    "jobs": 0,
+    "error": "",
 }
-gpu_lock = threading.Lock()
 
 
 def log(*a):
@@ -72,150 +65,78 @@ def check_token(token: str | None):
         raise HTTPException(status_code=401, detail="unauthorised")
 
 
-# ---------------------------------------------------------------- model
-def load_model():
+def session_ok(t: str) -> float:
+    """Returns the expiry (unix seconds) of a valid session token, or 0."""
     try:
-        from pipeline_wan import WanVideoEditPipeline  # noqa: WPS433 (WearAct repo)
-
-        t0 = time.time()
-        torch.cuda.set_device(torch.device(DEVICE))
-        pipe = WanVideoEditPipeline.from_pretrained(
-            str(WEIGHTS / "Wan2.2-TI2V-5B"),
-            checkpoint=str(WEIGHTS / "WearAct-480p" / "model.safetensors"),
-            allow_legacy_checkpoint=True,
-        ).to(DEVICE)
-
-        # Low-VRAM: keep T5 on the CPU, cache each prompt's embedding on disk.
-        te = pipe.text_encoder.to("cpu")
-        torch.cuda.empty_cache()
-        dev = torch.device(DEVICE)
-        memory_cache: dict[str, object] = {}
-
-        def cached_text_forward(text_prompts):
-            prompt = text_prompts[0]
-            key = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:32]
-            path = CACHE_DIR / f"emb_{key}.pt"
-            if key in memory_cache:
-                ctx = memory_cache[key]
-            elif path.exists():
-                ctx = torch.load(path, map_location="cpu", weights_only=True)
-                memory_cache[key] = ctx
-            else:
-                s = time.time()
-                ids, mask = te.tokenizer(text_prompts)
-                seq_lens = mask.gt(0).sum(dim=1).long()
-                with torch.no_grad():
-                    ctx = te.text_encoder(ids, mask)
-                for u, v in zip(ctx, seq_lens):
-                    u[v:] = 0.0
-                ctx = [u.detach().cpu() for u in ctx] if isinstance(ctx, (list, tuple)) else ctx.detach().cpu()
-                torch.save(ctx, path)
-                memory_cache[key] = ctx
-                log(f"T5 on CPU {time.time() - s:.1f}s (cached {key})")
-            moved = [u.to(dev) for u in ctx] if isinstance(ctx, (list, tuple)) else ctx.to(dev)
-            return {"prompt_embeds": moved}
-
-        te.forward = cached_text_forward
-        state["pipe"] = pipe
-        log(f"model ready in {time.time() - t0:.0f}s, GPU memory {torch.cuda.memory_allocated() / 1e9:.1f} GB")
-    except Exception as e:  # keep the process alive so /health can report the error
-        state["error"] = f"{type(e).__name__}: {e}"
-        log("model load failed\n" + traceback.format_exc())
-    finally:
-        state["loading"] = False
+        sid, exp, sig = t.split(".")
+        want = base64.urlsafe_b64encode(hmac.new(TOKEN.encode(), f"{sid}.{exp}".encode(), hashlib.sha256).digest()).rstrip(b"=").decode()
+        if hmac.compare_digest(sig, want) and float(exp) > time.time():
+            return float(exp)
+    except (ValueError, AttributeError):
+        pass
+    return 0.0
 
 
-def read_video(path: str, max_seconds: float):
-    """Returns (frames [T,H,W,3], fps) at about TARGET_FPS, at most max_seconds long.
-    Uses WearAct's own reader (same format its CLI feeds the pipeline), then drops frames to TARGET_FPS."""
-    try:
-        from main import _read_video_rgb  # WearAct inference/main.py
-    except Exception:
-        _read_video_rgb = None
-    if _read_video_rgb is not None:
-        import av
-
-        with av.open(path) as c:
-            s = c.streams.video[0]
-            src_fps = float(s.average_rate or s.guessed_rate or 30)
-        video, fps = _read_video_rgb(Path(path), max_frames=int(max_seconds * src_fps) + 1)
-        fps = float(fps or src_fps)
-        step = max(1, round(fps / TARGET_FPS))
-        video = video[::step]
-        if len(video) < 5:
-            raise HTTPException(status_code=422, detail="The clip is too short. Record at least 1 second.")
-        return video, fps / step
-
-    import av
-
-    with av.open(path) as container:
-        stream = container.streams.video[0]
-        src_fps = float(stream.average_rate or stream.guessed_rate or 30)
-        step = max(1, round(src_fps / TARGET_FPS))
-        out_fps = src_fps / step
-        limit = int(max_seconds * out_fps)
-        frames = []
-        for i, frame in enumerate(container.decode(stream)):
-            if i % step:
-                continue
-            frames.append(frame.to_ndarray(format="rgb24"))
-            if len(frames) >= limit:
-                break
-    if len(frames) < 5:
-        raise HTTPException(status_code=422, detail="The clip is too short. Record at least 1 second.")
-    return np.stack(frames), out_fps
+def ready() -> bool:
+    return state["studio_loaded"] and state["tunnel_ok"] and bool(state["live_url"])
 
 
-def write_mp4(frames_iter, fps: float) -> bytes:
-    """Encodes float frames [0,1] to H.264 MP4 (falls back to MPEG-4 if H.264 is unavailable)."""
-    import av
+# ---------------------------------------------------------------- tunnel + probes
+def tunnel_loop():
+    """Keeps a Cloudflare quick tunnel to this worker open; restarts it if it dies."""
+    while True:
+        if not os.path.exists(CLOUDFLARED):
+            state["error"] = f"cloudflared missing at {CLOUDFLARED}"
+            time.sleep(30)
+            continue
+        log("starting tunnel")
+        proc = subprocess.Popen(
+            [CLOUDFLARED, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORT}"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        for line in proc.stdout:  # cloudflared prints the URL in a banner
+            m = TUNNEL_RE.search(line)
+            if m and m.group(0) != state["live_url"]:
+                state["live_url"] = m.group(0)
+                state["tunnel_ok"] = False
+                log("tunnel url", state["live_url"])
+        proc.wait()
+        log("tunnel exited", proc.returncode)
+        state["live_url"], state["tunnel_ok"] = "", False
+        time.sleep(5)
 
-    tmp = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
-    tmp.close()
-    container = av.open(tmp.name, mode="w")
-    stream = None
-    try:
-        for chunk in frames_iter:
-            for f in chunk:
-                img = (np.clip(f, 0.0, 1.0) * 255).astype(np.uint8)
-                if stream is None:
-                    h, w = img.shape[:2]
-                    for codec in ("libx264", "h264", "libopenh264", "mpeg4"):
-                        try:
-                            stream = container.add_stream(codec, rate=round(fps))
-                            break
-                        except Exception:  # codec not built into this FFmpeg
-                            continue
-                    stream.width, stream.height = w - w % 2, h - h % 2
-                    stream.pix_fmt = "yuv420p"
-                    if stream.codec_context.name in ("libx264", "h264"):
-                        stream.options = {"crf": "20", "preset": "veryfast", "movflags": "+faststart"}
-                img = img[: stream.height, : stream.width]
-                for packet in stream.encode(av.VideoFrame.from_ndarray(img, format="rgb24")):
-                    container.mux(packet)
-        if stream is not None:
-            for packet in stream.encode():
-                container.mux(packet)
-    finally:
-        container.close()
-    data = Path(tmp.name).read_bytes()
-    os.unlink(tmp.name)
-    return data
+
+def get_json(url: str, timeout: float = 8):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "drape-worker"}), timeout=timeout) as r:
+        return json.loads(r.read().decode() or "{}")
+
+
+def probe_loop():
+    while True:
+        try:
+            state["studio_loaded"] = bool(get_json(f"{STUDIO}/health", 5).get("runtime_loaded"))
+        except Exception:
+            state["studio_loaded"] = False
+        url = state["live_url"]
+        if url:
+            try:
+                state["tunnel_ok"] = get_json(f"{url}/health", 10).get("ok") is True
+            except Exception:
+                state["tunnel_ok"] = False  # a fresh quick tunnel can take ~30 s to resolve
+        time.sleep(10 if not ready() else 20)
 
 
 # ---------------------------------------------------------------- self-stop watchdog
-def stop_self(reason: str):
+def stop_self(reason: str) -> bool:
     """Stops this Vast instance (data stays on disk). Uses the per-instance key Vast puts in the container."""
-    cid = os.environ.get("CONTAINER_ID")
-    key = os.environ.get("CONTAINER_API_KEY")
+    cid, key = os.environ.get("CONTAINER_ID"), os.environ.get("CONTAINER_API_KEY")
     log(f"self-stop: {reason}")
     if not cid or not key:
         log("CONTAINER_ID / CONTAINER_API_KEY not set; cannot stop myself")
         return False
     req = urllib.request.Request(
         f"https://console.vast.ai/api/v0/instances/{cid}",
-        data=json.dumps({"state": "stopped"}).encode(),
-        method="PUT",
+        data=json.dumps({"state": "stopped"}).encode(), method="PUT",
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
     )
     try:
@@ -231,98 +152,88 @@ def watchdog():
     while True:
         time.sleep(30)
         now = time.time()
-        if state["busy"]:
+        if state["active"] or now - state["last_stream_end"] < 120 or now < state["deadline"]:
             continue
-        if now > state["deadline"] and now - state["last_job_end"] > 120:
-            if stop_self(f"no heartbeat from the Drape server and idle past deadline"):
-                state["deadline"] = now + 600  # don't spam while Vast stops us
-            else:
-                state["deadline"] = now + 300
+        state["deadline"] = now + (600 if stop_self("no heartbeat from the Drape server and nobody streaming") else 300)
 
 
 # ---------------------------------------------------------------- routes
+def status():
+    return {
+        "ready": ready(),
+        "loading": not state["studio_loaded"],
+        "active": state["active"],
+        "live_url": state["live_url"] if state["tunnel_ok"] else "",
+        "error": state["error"],
+    }
+
+
 @app.get("/health")
 def health():
-    return {"ok": True, "ready": state["pipe"] is not None, "loading": state["loading"], "busy": state["busy"], "error": state["error"]}
+    s = status()
+    return {"ok": True, "ready": s["ready"], "loading": s["loading"], "active": s["active"], "error": s["error"]}
 
 
 @app.post("/heartbeat")
 def heartbeat(body: dict, x_worker_token: str | None = Header(default=None)):
     check_token(x_worker_token)
-    seconds = body.get("stop_after_seconds", IDLE_STOP_MINUTES * 60)
     try:
-        seconds = max(60.0, min(float(seconds), 24 * 3600.0))
+        seconds = max(60.0, min(float(body.get("stop_after_seconds", IDLE_STOP_MINUTES * 60)), 24 * 3600.0))
     except (TypeError, ValueError):
         seconds = IDLE_STOP_MINUTES * 60
     state["deadline"] = time.time() + seconds
-    return {"ready": state["pipe"] is not None, "busy": state["busy"], "loading": state["loading"], "error": state["error"], "jobs": state["jobs"]}
+    return status()
 
 
-@app.post("/tryon")
-def tryon(
-    video: UploadFile = File(...),
-    garment: UploadFile = File(...),
-    prompt: str = Form(...),
-    garment_key: str = Form(""),
-    max_seconds: float = Form(6),
-    x_worker_token: str | None = Header(default=None),
-):
-    check_token(x_worker_token)
-    pipe = state["pipe"]
-    if pipe is None:
-        raise HTTPException(status_code=503, detail=state["error"] or "Model is still loading")
-    if not gpu_lock.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="GPU busy")
-    state["busy"] = True
-    t0 = time.time()
-    tmp_path = None
+@app.websocket("/ws")
+async def ws_proxy(client: WebSocket):
+    exp = session_ok(client.query_params.get("t", ""))
+    if not exp:
+        await client.close(code=4401)
+        return
+    await client.accept()
+    state["active"] += 1
     try:
-        if len(prompt) > 600:
-            raise HTTPException(status_code=400, detail="Prompt too long")
-        max_seconds = max(1.0, min(float(max_seconds), MAX_SECONDS_CAP))
-        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
-            f.write(video.file.read())
-            tmp_path = f.name
-        frames, fps = read_video(tmp_path, max_seconds)
-        try:
-            reference = Image.open(io.BytesIO(garment.file.read())).convert("RGB")
-        except Exception:
-            raise HTTPException(status_code=400, detail="Garment image is not valid")
+        async with websockets.connect(STUDIO.replace("http", "ws", 1) + "/ws", max_size=None, ping_interval=20) as studio:
 
-        def chunks():
-            for chunk in pipe.stream(prompt, frames, reference, seed=42):
-                yield chunk.frames
+            async def up():
+                while True:
+                    msg = await client.receive()
+                    if msg["type"] == "websocket.disconnect":
+                        return
+                    if msg.get("bytes") is not None:
+                        await studio.send(msg["bytes"])
+                    elif msg.get("text") is not None:
+                        await studio.send(msg["text"])
 
-        data = write_mp4(chunks(), fps)
-        state["jobs"] += 1
-        log(f"try-on {garment_key or '-'}: {len(frames)} frames @ {fps:.1f} fps in {time.time() - t0:.1f}s")
-        return Response(content=data, media_type="video/mp4")
-    except HTTPException:
-        raise
-    except torch.cuda.OutOfMemoryError:
-        torch.cuda.empty_cache()
-        raise HTTPException(status_code=422, detail="The clip is too large for this GPU. Record a shorter clip.")
-    except Exception as e:
-        log("try-on failed\n" + traceback.format_exc())
-        raise HTTPException(status_code=500, detail=f"Try-on failed: {type(e).__name__}")
+            async def down():
+                async for msg in studio:
+                    if isinstance(msg, bytes):
+                        await client.send_bytes(msg)
+                    else:
+                        await client.send_text(msg)
+
+            tasks = [asyncio.create_task(up()), asyncio.create_task(down())]
+            done, pending = await asyncio.wait(tasks, timeout=max(1.0, exp - time.time()), return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            if not done:  # session time is up
+                await client.send_text(json.dumps({"type": "session_timeout", "message": "Your live try-on time is up."}))
+    except (WebSocketDisconnect, websockets.ConnectionClosed, OSError) as e:
+        log("stream ended", type(e).__name__)
     finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        state["busy"] = False
-        state["last_job_end"] = time.time()
-        gpu_lock.release()
-
-
-@app.exception_handler(Exception)
-def unhandled(_req, exc):
-    log("unhandled", exc)
-    return JSONResponse(status_code=500, content={"detail": "Internal error"})
+        state["active"] -= 1
+        state["last_stream_end"] = time.time()
+        try:
+            await client.close()
+        except RuntimeError:
+            pass
 
 
 if __name__ == "__main__":
     if len(TOKEN) < 24:
         log("WORKER_TOKEN is missing or shorter than 24 characters; refusing to start")
         sys.exit(1)
-    threading.Thread(target=load_model, daemon=True).start()
-    threading.Thread(target=watchdog, daemon=True).start()
+    for fn in (tunnel_loop, probe_loop, watchdog):
+        threading.Thread(target=fn, daemon=True).start()
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="warning")

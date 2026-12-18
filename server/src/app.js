@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url'
 import express from 'express'
 import cors from 'cors'
 import mongoose from 'mongoose'
@@ -10,7 +11,10 @@ import creditRoutes from './routes/credits.js'
 import tryonRoutes from './routes/tryon.js'
 import adminRoutes from './routes/admin.js'
 import gpuAdminRoutes from './routes/gpu-admin.js'
+import liveRoutes from './routes/live.js'
 import { assertId, httpError } from './util.js'
+
+const LIVE_PAGE = fileURLToPath(new URL('../public/live.html', import.meta.url))
 
 export function createApp() {
   const app = express()
@@ -69,7 +73,14 @@ export function createApp() {
   app.use('/api/admin/gpu', gpuAdminRoutes)
   app.use('/api/admin', adminRoutes)
 
+  app.use('/api', liveRoutes)
   app.use('/api', tryonRoutes)
+
+  // Live try-on page: the app opens it in a WebView (https is required for the camera).
+  app.get('/live', (_req, res) => {
+    res.set({ 'Cache-Control': 'no-cache', 'Permissions-Policy': 'camera=(self)' })
+    res.sendFile(LIVE_PAGE)
+  })
 
   app.use((_req, _res, next) => next(httpError(404, 'Not found')))
 

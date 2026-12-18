@@ -207,7 +207,7 @@ export default function Index() {
       case 'consent': return <Consent garment={garment} back={back} onAgree={() => { setConsent(true); replace('liveCamera') }} />
       case 'liveCamera': return (
         <LiveCamera garment={garment} token={token} isOrg={isOrg} unlimited={!!session?.user?.unlimitedCredits} costs={costs} onError={onTryError}
-          onJob={out => { const j = { ...out, garment }; setLiveJob(j); replace('liveJob', j) }} {...shared} />
+          onBalance={onBalance} {...shared} />
       )
       case 'liveJob': return (
         <LiveJob job={p} token={token} isOrg={isOrg} saveLook={saveLook} onBalance={onBalance}

@@ -34,6 +34,8 @@ const view = s => ({
   lastStartAt: s.lastStartAt,
   lastStopAt: s.lastStopAt,
   failures: s.failures,
+  auto: !!s.auto,
+  liveUrl: s.liveUrl || '',
   createdAt: s.createdAt,
 })
 

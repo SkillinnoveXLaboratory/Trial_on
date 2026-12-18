@@ -132,6 +132,22 @@ export function offerQuery(g, { type = 'ondemand', all = false } = {}) {
   }
 }
 
+// Offers the auto-rent rule may take: WearAct-capable, the configured GPU model(s), inside the price
+// range. Most reliable first among equal prices, so a flaky host is not picked just for a cent.
+export function autoRentQuery(g) {
+  const q = offerQuery(g)
+  q.dph_total = { gte: g.minPricePerHour || 0, lte: g.maxPricePerHour }
+  if (g.gpuNames?.length) q.gpu_name = { in: g.gpuNames }
+  return q
+}
+export function autoRentCandidates(raw, g) {
+  const names = (g.gpuNames || []).map(n => n.toLowerCase())
+  return normaliseOffers(raw, g)
+    .filter(o => o.pricePerHour >= (g.minPricePerHour || 0))
+    .filter(o => !names.length || names.some(n => o.gpuName.toLowerCase() === n))
+    .sort((a, b) => a.pricePerHour - b.pricePerHour || b.reliability - a.reliability)
+}
+
 const countryOf = loc => {
   const m = String(loc || '').match(/,\s*([A-Z]{2})\s*$/) || String(loc || '').match(/^([A-Z]{2})$/)
   return m ? m[1] : ''

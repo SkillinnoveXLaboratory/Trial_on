@@ -284,6 +284,11 @@ describe('GPU manager (Vast.ai)', () => {
   const videoForm = productId => { const f = new FormData(); f.append('productId', productId); f.append('video', new Blob([MP4], { type: 'video/mp4' }), 'clip.mp4'); return f }
 
   before(async () => {
+    // These tests use a hand-managed pool with the older 4090 rules; auto-rent has its own suite below.
+    await setSettings({
+      'gpu.autoRent': false, 'gpu.idleMinutes': 5, 'gpu.maxPricePerHour': 0.8, 'gpu.minPricePerHour': 0,
+      'gpu.minGpuRamGb': 24, 'gpu.minCpuRamGb': 64, 'gpu.minReliability': 0.99, 'gpu.gpuNames': [],
+    })
     fake = makeFakeVast()
     setVastClient(fake)
     workerReady = new Set()
@@ -518,5 +523,191 @@ describe('GPU manager (Vast.ai)', () => {
     assert.equal((await api('DELETE', `/api/admin/gpu/servers/${srv._id}`, { token: adminToken, body: {} })).status, 400)
     assert.equal((await api('DELETE', `/api/admin/gpu/servers/${srv._id}`, { token: adminToken, body: { confirm: 7001 } })).status, 200)
     assert.equal(fake.instances.has(7001), false)
+  })
+})
+
+/* ---------- live sessions + auto-rent (RTX 5090 profile) ---------- */
+describe('Live try-on with auto-rented GPUs', () => {
+  let fake
+  let org
+  let product
+  const ready = new Set() // worker hosts whose studio + tunnel are up
+  const TUNNEL = host => `https://${host.replace(/[.:]/g, '-')}.trycloudflare.com`
+  const boot = id => Object.assign(fake.instances.get(id), { actual_status: 'running', intended_status: 'running', public_ipaddr: `10.1.0.${id % 250}`, ports: { '8000/tcp': [{ HostIp: '0.0.0.0', HostPort: '41000' }] } })
+  const hostOf = id => `10.1.0.${id % 250}:41000`
+  const creates = () => fake.calls.filter(c => c[0] === 'create')
+  const live = (path, key, init = {}) => api(init.method || 'GET', `/api/live${path}${path.includes('?') ? '&' : '?'}k=${encodeURIComponent(key)}`, init)
+
+  before(async () => {
+    await GpuServer.deleteMany({})
+    await Job.updateMany({ status: { $in: ['queued', 'starting_gpu', 'processing'] } }, { status: 'failed' })
+    await setSettings({
+      'gpu.power': 'auto', 'gpu.autoRent': true, 'gpu.gpuNames': ['RTX 5090'], 'gpu.minPricePerHour': 0.2, 'gpu.maxPricePerHour': 0.5,
+      'gpu.minGpuRamGb': 30, 'gpu.minCpuRamGb': 30, 'gpu.minReliability': 0.98, 'gpu.idleMinutes': 2, 'gpu.schedule.enabled': false,
+      creditCostVideo: 5, liveMinutes: 5, guestDailyLimit: 1,
+    })
+    fake = makeFakeVast()
+    let next = 500
+    fake.searchOffers = async query => {
+      fake.lastQuery = query
+      return [
+        { id: 13, gpu_name: 'RTX 5090', num_gpus: 1, gpu_ram: 32607, cpu_ram: 31744, reliability: 0.998, geolocation: 'South Korea, KR', dph_total: 0.517, cuda_max_good: 13, disk_space: 500 },
+        { id: 14, gpu_name: 'RTX 5090', num_gpus: 1, gpu_ram: 32607, cpu_ram: 64000, reliability: 0.995, geolocation: 'Texas, US', dph_total: 0.42, cuda_max_good: 13, disk_space: 300 },
+        { id: 15, gpu_name: 'RTX 5090', num_gpus: 1, gpu_ram: 32607, cpu_ram: 64000, reliability: 0.99, geolocation: 'Poland, PL', dph_total: 0.12, cuda_max_good: 13, disk_space: 300 },
+        { id: 16, gpu_name: 'RTX 4090', num_gpus: 1, gpu_ram: 24564, cpu_ram: 64000, reliability: 0.999, geolocation: 'Ohio, US', dph_total: 0.3, cuda_max_good: 13, disk_space: 300 },
+      ]
+    }
+    fake.createInstance = async (offerId, body) => {
+      const id = ++next
+      fake.calls.push(['create', offerId, body, id])
+      fake.instances.set(id, { id, actual_status: 'loading', intended_status: 'running', gpu_name: 'RTX 5090', num_gpus: 1, gpu_ram: 32607, dph_total: 0.42, ports: {} })
+      return id
+    }
+    setVastClient(fake)
+    gpu.setWorkerFetch(async (url, init) => {
+      const host = new URL(url).host
+      assert.equal(init.headers['X-Worker-Token'], process.env.WORKER_TOKEN)
+      const up = ready.has(host)
+      return new Response(JSON.stringify({ ready: up, loading: !up, active: 0, live_url: up ? TUNNEL(host) : '' }), { headers: { 'content-type': 'application/json' } })
+    })
+    gpu._resetForTests()
+    org = await register('live@shop.dev')
+    await User.updateOne({ _id: org.user._id }, { credits: 20 })
+    product = (await api('POST', '/api/products', { token: org.token, form: productForm({ name: 'Linen Kurta', category: 'Ethnic', type: 'kurta' }) })).data.product
+  })
+
+  test('the live page is served over the API host', async () => {
+    const r = await fetch(`${base}/live`)
+    assert.equal(r.status, 200)
+    assert.match(await r.text(), /Live try-on/)
+  })
+
+  test('a live session with an empty pool auto-rents the cheapest matching GPU', async () => {
+    assert.equal((await api('GET', '/api/gpu/status')).data.state, 'off') // empty pool but auto-rent is on
+    const r = await api('POST', '/api/live', { token: org.token, body: { productId: product._id } })
+    assert.equal(r.status, 201, JSON.stringify(r.data))
+    assert.ok(r.data.session.key.length >= 30)
+    assert.match(r.data.session.path, /^\/live#s=[a-f0-9]{24}&k=/)
+    assert.equal((await User.findById(org.user._id)).credits, 20) // nothing charged before the stream starts
+
+    await gpu.tick()
+    assert.equal(creates().length, 1)
+    assert.equal(creates()[0][1], 14) // 0.12 below the range, 0.517 above it, 4090 not an allowed model
+    assert.deepEqual(fake.lastQuery.gpu_name, { in: ['RTX 5090'] })
+    assert.deepEqual(fake.lastQuery.dph_total, { gte: 0.2, lte: 0.5 })
+    assert.match(creates()[0][2].onstart, /onstart\.sh/)
+    const srv = await GpuServer.findOne({ vastId: creates()[0][3] })
+    assert.equal(srv.auto, true)
+    const st = (await api('GET', '/api/gpu/status')).data
+    assert.equal(st.state, 'starting')
+    assert.ok(st.etaSeconds > 600) // a new machine installs WearAct first
+
+    await gpu.tick()
+    assert.equal(creates().length, 1) // one rent only while it boots
+  })
+
+  test('the page waits, then gets a signed stream address and is charged once', async () => {
+    const s = (await api('POST', '/api/live', { token: org.token, body: { productId: product._id } })).data.session
+    assert.equal((await api('GET', `/api/live/${s.id}?k=wrong-key-wrong-key-wrong`)).status, 404)
+    let st = await live(`/${s.id}`, s.key)
+    assert.equal(st.status, 200)
+    assert.equal(st.data.status, 'queued')
+    assert.equal(st.data.ready, false)
+    assert.equal(st.data.product.name, 'Linen Kurta')
+    const early = await live(`/${s.id}/start`, s.key, { method: 'POST' })
+    assert.equal(early.status, 409)
+    assert.equal(early.data.code, 'GPU_NOT_READY')
+
+    const id = creates()[0][3]
+    boot(id)
+    ready.add(hostOf(id))
+    await gpu.tick()
+    st = await live(`/${s.id}`, s.key)
+    assert.equal(st.data.ready, true)
+
+    const garment = await fetch(`${base}/api/live/${s.id}/garment?k=${encodeURIComponent(s.key)}`)
+    assert.equal(garment.status, 200)
+    assert.match(garment.headers.get('content-type'), /^image\//)
+
+    const go = await live(`/${s.id}/start`, s.key, { method: 'POST' })
+    assert.equal(go.status, 200, JSON.stringify(go.data))
+    assert.equal(go.data.balance, 15)
+    assert.match(go.data.prompt, /\[image1\]/)
+    const url = new URL(go.data.ws)
+    assert.equal(url.protocol, 'wss:')
+    assert.equal(url.host, TUNNEL(hostOf(id)).slice(8))
+    const [sid, exp, sig] = url.searchParams.get('t').split('.')
+    assert.equal(sid, String(s.id))
+    assert.ok(Number(exp) * 1000 > Date.now() + 4 * 60_000)
+    const { createHmac } = await import('node:crypto')
+    assert.equal(sig, createHmac('sha256', process.env.WORKER_TOKEN).update(`${sid}.${exp}`).digest('base64url'))
+
+    const again = await live(`/${s.id}/start`, s.key, { method: 'POST' }) // reconnect: free
+    assert.equal(again.status, 200)
+    assert.equal((await User.findById(org.user._id)).credits, 15)
+    assert.equal((await Transaction.find({ org: org.user._id, kind: 'tryon_live' })).length, 1)
+
+    assert.equal((await live(`/${s.id}/end`, s.key, { method: 'POST' })).status, 200)
+    assert.equal((await Job.findById(s.id)).status, 'done')
+    assert.equal((await live(`/${s.id}/start`, s.key, { method: 'POST' })).status, 410)
+  })
+
+  test('credits and guest limits are checked before a session opens', async () => {
+    await User.updateOne({ _id: org.user._id }, { credits: 2 })
+    const poor = await api('POST', '/api/live', { token: org.token, body: { productId: product._id } })
+    assert.equal(poor.status, 402)
+    assert.equal(poor.data.code, 'INSUFFICIENT_CREDITS')
+    await User.updateOne({ _id: org.user._id }, { credits: 20 })
+
+    const pub = (await api('GET', '/api/products/public')).data.products[0]
+    const h = { 'X-Device-Id': 'live-device-0001' }
+    const g = (await api('POST', '/api/live', { headers: h, body: { productId: pub._id } })).data.session
+    const go = await live(`/${g.id}/start`, g.key, { method: 'POST' })
+    assert.equal(go.status, 200, JSON.stringify(go.data))
+    assert.deepEqual(go.data.guest, { used: 1, limit: 1 })
+    const second = await api('POST', '/api/live', { headers: h, body: { productId: pub._id } })
+    assert.equal(second.status, 429)
+    assert.equal(second.data.code, 'GUEST_LIMIT')
+    await live(`/${g.id}/end`, g.key, { method: 'POST' })
+  })
+
+  test('stops after 2 idle minutes, and replaces a GPU that cannot resume', async () => {
+    const first = creates()[0][3]
+    // a page that is still open keeps the GPU on…
+    gpu._setActivity(Date.now() - 3 * 60_000)
+    await gpu.tick()
+    assert.equal(fake.calls.filter(c => c[0] === 'stopped' && c[1] === first).length, 0)
+    // …once it stops pinging (app closed), 2 idle minutes stop the GPU
+    await Job.updateMany({ kind: 'live', status: 'queued' }, { lastPingAt: new Date(Date.now() - 5 * 60_000) })
+    gpu._setActivity(Date.now() - 3 * 60_000)
+    await gpu.tick()
+    assert.equal(fake.calls.filter(c => c[0] === 'stopped' && c[1] === first).length, 1)
+
+    // the machine's GPU was rented by someone else while we were stopped
+    fake.failStart.add(first)
+    ready.clear()
+    const s = (await api('POST', '/api/live', { token: org.token, body: { productId: product._id } })).data.session
+    await gpu.tick()
+    assert.equal((await GpuServer.findOne({ vastId: first })).lastStatus, 'destroyed')
+    assert.equal(fake.instances.has(first), false)
+    assert.equal(creates().length, 2) // a fresh one with the same rules
+    const second = creates()[1][3]
+    boot(second)
+    ready.add(hostOf(second))
+    await gpu.tick()
+    assert.equal((await live(`/${s.id}`, s.key)).data.ready, true)
+    await live(`/${s.id}/end`, s.key, { method: 'POST' })
+  })
+
+  test('admin can tune the auto-rent rules', async () => {
+    const bad = await api('PUT', '/api/admin/settings', { token: adminToken, body: { gpu: { minPricePerHour: 0.6, maxPricePerHour: 0.5 } } })
+    assert.equal(bad.status, 400)
+    const ok = await api('PUT', '/api/admin/settings', { token: adminToken, body: { liveMinutes: 8, gpu: { gpuNames: 'RTX 5090, RTX 4090', minPricePerHour: 0.25, autoRent: true } } })
+    assert.equal(ok.status, 200, JSON.stringify(ok.data))
+    assert.deepEqual(ok.data.settings.gpu.gpuNames, ['RTX 5090', 'RTX 4090'])
+    assert.equal(ok.data.settings.liveMinutes, 8)
+    assert.equal((await api('PUT', '/api/admin/settings', { token: adminToken, body: { gpu: { gpuNames: ['RTX;rm -rf'] } } })).status, 400)
+    const ov = await api('GET', '/api/admin/gpu/overview', { token: adminToken })
+    assert.equal(ov.data.servers.every(s => s.auto), true)
   })
 })
