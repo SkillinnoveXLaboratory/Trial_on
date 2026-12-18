@@ -18,7 +18,7 @@ import { buildVideoPrompt, httpError } from './util.js'
 
 const DEAD = new Set(['exited', 'offline', 'unknown', 'destroyed'])
 const START_GRACE_MS = 3 * 60_000 // Vast may still report "exited" just after a start command
-const START_TIMEOUT_MS = 25 * 60_000 // first boot on a new machine installs WearAct + weights (~15 min)
+const START_TIMEOUT_MS = 45 * 60_000 // first boot on a new machine installs WearAct + weights (~15 min)
 const RESUME_TIMEOUT_MS = 8 * 60_000 // a server that was ready before loads in ~2.5 min; longer = its GPU is gone
 const LIVE_PING_MS = 60_000 // a live page pings every ~20 s; older = the customer left
 const AUTO_RENT_LIMIT = 3 // per 6 hours, so a bad market cannot rent machines in a loop
@@ -26,7 +26,7 @@ const JOB_WAIT_MS = 30 * 60_000
 const JOB_RUN_MS = 15 * 60_000
 const WAKE_HOLD_MS = 3 * 60_000
 const BOOT_ETA_S = 180 // stopped server → model loaded
-const NEW_BOOT_ETA_S = 900 // freshly rented server: install + 23 GB of weights
+const NEW_BOOT_ETA_S = 1500 // freshly rented server: install + 23 GB of weights
 
 const state = {
   lastActivity: Date.now(),
@@ -385,7 +385,9 @@ export async function tick() {
     if (!shouldKeep) {
       for (const s of servers) {
         const st = serverState(s)
-        if ((st === 'ready' || st === 'starting' || (st === 'offline' && s.intendedStatus === 'running')) && !state.busy.has(String(s._id))) {
+        // A GPU still in its first setup (never healthy) is left to finish: stopping it mid-install wastes it.
+        const firstBoot = g.power !== 'off' && st === 'starting' && !s.lastHealthyAt
+        if (!firstBoot && (st === 'ready' || st === 'starting' || (st === 'offline' && s.intendedStatus === 'running')) && !state.busy.has(String(s._id))) {
           try { await stopServer(s, g.power === 'off' ? 'switched off' : `idle ${Math.round(idleFor / 60000)} min`) } catch (e) { state.lastError = e.message }
         }
       }
@@ -429,7 +431,7 @@ export async function publicStatus() {
       .map(s => ({ at: new Date(s.lastStartAt || Date.now()).getTime(), eta: s.lastHealthyAt ? BOOT_ETA_S : NEW_BOOT_ETA_S }))
       .sort((a, b) => b.at - a.at)[0]
     const elapsed = (Date.now() - starting.at) / 1000
-    return { state: 'starting', queue, etaSeconds: Math.max(20, Math.round(starting.eta - elapsed)) }
+    return { state: 'starting', queue, etaSeconds: Math.max(60, Math.round(starting.eta - elapsed)) }
   }
   // off: a stopped server resumes in ~3 min; with none left, a new one is rented (~15 min)
   return { state: 'off', queue, etaSeconds: servers.some(s => s.lastHealthyAt) ? BOOT_ETA_S : NEW_BOOT_ETA_S }
