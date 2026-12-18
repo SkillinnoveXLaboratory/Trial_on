@@ -90,10 +90,12 @@ r.post('/rent', async (req, res) => {
   const offerId = intIn(req.body?.offerId, 1, Number.MAX_SAFE_INTEGER, 'Offer id')
   const s = await getSettings({ fresh: true })
   const label = str(req.body?.label, 60) || `drape-gpu-${Date.now().toString(36)}`
-  // re-check the offer is still WearAct-capable before paying for it
-  const offers = normaliseOffers(await vast().searchOffers({ ...offerQuery(s.gpu), id: { eq: offerId } }), s.gpu)
+  // re-check the offer is still free (the admin chose it from the list, which may show offers outside the saved rules)
+  const offers = normaliseOffers(await vast().searchOffers({ ...offerQuery(s.gpu, { all: true }), id: { eq: offerId } }), s.gpu, { all: true })
   const offer = offers.find(o => Number(o.id) === offerId)
-  if (!offer) throw httpError(409, 'This offer is no longer available or no longer meets the WearAct requirements. Refresh the list.')
+  if (!offer) throw httpError(409, 'Someone else just rented this offer. Refresh the list and pick another.')
+  if (offer.gpuRamGb < 24) throw httpError(400, `${offer.gpuName} has ${offer.gpuRamGb} GB of GPU memory. Live try-on needs 24 GB or more.`)
+  if (/V100|P100|P40|K80|T4\b|M60|Titan/i.test(offer.gpuName)) throw httpError(400, `${offer.gpuName} is too old for live try-on (no bf16 support). Pick an RTX 5090, RTX 4090 or newer.`)
   const vastId = await vast().createInstance(offerId, rentBody(s.gpu, label))
   const count = await GpuServer.countDocuments({ lastStatus: { $ne: 'destroyed' } })
   const srv = await GpuServer.create({
