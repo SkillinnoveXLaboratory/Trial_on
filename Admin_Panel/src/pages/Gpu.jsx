@@ -45,7 +45,11 @@ function StatusHero({ data }) {
           <div key={k}><p className="text-[10px] uppercase tracking-wider font-bold text-[#50586c]">{k}</p><p className="text-sm font-bold mt-0.5">{v}</p></div>
         ))}
       </div>
-      {data.manager.lastError && <p className="text-[11px] text-rose-300 mt-3"><i className="fa-solid fa-triangle-exclamation" /> {data.manager.lastError}</p>}
+      {data.manager.lastError && (
+        <div className="flex flex-wrap items-center gap-3 mt-3">
+          <p className="text-[11px] text-rose-300"><i className="fa-solid fa-triangle-exclamation" /> {data.manager.lastError}</p>
+        </div>
+      )}
     </div>
   );
 }
@@ -158,7 +162,7 @@ function AutoRentCard({ gpu, renting }) {
         <div className="flex items-center justify-between gap-4">
           <div>
             <p className="text-xs font-bold text-gray-700">Find and rent a GPU automatically</p>
-            <p className="text-[11px] text-gray-400">In Auto mode: when a customer opens live try-on and no GPU in the pool can start (none yet, or its machine was taken while stopped), the cheapest matching offer is rented and set up (about 15 min). A failed auto GPU is destroyed and replaced. At most 3 rents per 6 hours.</p>
+            <p className="text-[11px] text-gray-400">In Auto mode: when a customer opens live try-on and no GPU in the pool can start (none yet, or its machine was taken while stopped), the cheapest matching offer is rented and set up (about 15 min). A failed auto GPU is destroyed and replaced. A machine that failed is skipped for 6 hours, so the next rent picks a different one.</p>
           </div>
           <Toggle checked={f.autoRent} onChange={(v) => setF((x) => ({ ...x, autoRent: v }))} label="Auto-rent" />
         </div>

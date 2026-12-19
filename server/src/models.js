@@ -156,6 +156,7 @@ const autoRentLogSchema = new Schema({
   machineId: Number,
   failed: { type: Boolean, default: false },
   reason: { type: String, default: '' },
+  counted: { type: Boolean, default: true }, // false after an admin pressed Resume auto-rent
 }, { timestamps: true })
 autoRentLogSchema.index({ createdAt: 1 }, { expireAfterSeconds: 7 * 86400 })
 export const AutoRentLog = model('AutoRentLog', autoRentLogSchema)

@@ -22,7 +22,7 @@ phone (app WebView: https://<api>/live)  ──wss──►  Cloudflare tunnel  
 * **Auto start**: a customer opens live try-on → the first enabled GPU in the pool starts (about 3 min).
 * **Auto rent**: if none can start (empty pool, or the machine was taken while stopped), the cheapest offer
   matching *Auto-rent* (default: RTX 5090, $0.20–0.50/h, 30 GB VRAM, 30 GB RAM, 98% reliability) is rented.
-  A failed auto-rented GPU is destroyed and replaced. At most 3 auto rents per 6 hours.
+  A failed auto-rented GPU is destroyed and replaced. A machine that failed is skipped for 6 hours; there is no pause.
 * **Auto stop**: 2 minutes with no live page open → stop (the disk and model stay, so the next start is quick).
 
 All of this is set in the Admin Panel → GPU servers. The server needs `VAST_API_KEY` and `WORKER_TOKEN`

@@ -4,7 +4,7 @@
 //                  If it fails or Vast reports it exited/offline, the next server in the pool is tried (failover).
 //  • Auto rent   – if no server in the pool can start (none yet, or the machine's GPU was taken while stopped),
 //                  the cheapest offer matching the GPU rules (default RTX 5090, $0.2–0.5/h) is rented. An
-//                  auto-rented server that fails is destroyed and replaced. At most 3 auto rents per 6 hours.
+//                  auto-rented server that fails is destroyed and replaced. A machine that failed is skipped for 6 hours.
 //  • Auto stop   – no request for `idleMinutes` (default 2) and outside working hours → stop.
 //  • Working hours schedule and a master switch (auto / on / off) set from the Admin Panel.
 //  • Heartbeat   – every tick tells each running worker when to stop itself, so a GPU is never left running
@@ -23,7 +23,6 @@ const START_GRACE_MS = 3 * 60_000 // Vast may still report "exited" just after a
 const START_TIMEOUT_MS = 45 * 60_000 // first boot on a new machine installs WearAct + weights (~15 min)
 const RESUME_TIMEOUT_MS = 8 * 60_000 // a server that was ready before loads in ~2.5 min; longer = its GPU is gone
 const LIVE_PING_MS = 60_000 // a live page pings every ~20 s; older = the customer left
-const AUTO_RENT_LIMIT = 3 // per 6 hours, so a bad market cannot rent machines in a loop
 const JOB_WAIT_MS = 30 * 60_000
 const JOB_RUN_MS = 15 * 60_000
 const WAKE_HOLD_MS = 3 * 60_000
@@ -207,8 +206,6 @@ export async function autoRent(g, why = 'no GPU could start') {
   if (state.renting) return null
   if (!config.workerToken || config.workerToken.length < 24) { state.lastError = 'Auto-rent needs WORKER_TOKEN (24+ characters) on the server'; return null }
   const since = new Date(Date.now() - 6 * 3600_000)
-  const recent = await AutoRentLog.countDocuments({ createdAt: { $gt: since } })
-  if (recent >= AUTO_RENT_LIMIT) { state.lastError = `Auto-rent paused: ${AUTO_RENT_LIMIT} GPUs were rented in the last 6 hours. Check the GPU page.`; return null }
   state.renting = true
   try {
     const bad = new Set((await AutoRentLog.find({ failed: true, createdAt: { $gt: since } }).lean()).map(x => x.machineId).filter(Boolean))
