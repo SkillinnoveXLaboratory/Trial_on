@@ -40,7 +40,7 @@ if [ "${1:-}" = "stop" ]; then
   exit 0
 fi
 
-say() { printf '\n[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+say() { printf '\n[%s] %s\n' "$(date +%H:%M:%S)" "$*"; printf '%s' "$*" > "${DRAPE_STAGE_FILE:-/root/drape/stage}" 2>/dev/null || true; }
 
 say "GPU"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader

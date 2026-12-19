@@ -28,6 +28,14 @@ phone (app WebView: https://<api>/live)  ──wss──►  Cloudflare tunnel  
 All of this is set in the Admin Panel → GPU servers. The server needs `VAST_API_KEY` and `WORKER_TOKEN`
 (24+ random characters) in its environment.
 
+## A GPU rented in the Vast console
+
+Admin Panel → GPU servers → **Import instance** → copy the one-line setup command → paste it in the GPU's
+terminal (Vast → Open → Terminal, or SSH). It carries only that GPU's own key (derived from `WORKER_TOKEN`),
+installs everything, and hooks itself into the boot so it starts again after a stop. The worker reports in to
+the server itself (`POST /api/gpu/worker`), so no port has to be opened. The terminal button on the server
+row shows the command again.
+
 ## Logs on a GPU
 
 `/root/drape/onstart.log`, `/root/drape/worker.log`, `/root/wearact_live/demo.log` (per-chunk timing).

@@ -4,8 +4,9 @@ import { GpuServer, Settings } from '../models.js'
 import { requireAdmin } from '../auth.js'
 import { audit, clearSettingsCache, getSettings } from '../services.js'
 import { normaliseOffers, OFFER_TYPES, offerQuery, rentBody, vast, vastConfigured } from '../vast.js'
-import { busyJob, kick, managerInfo, publicStatus, serverState, startServer, stopServer, tick, touch } from '../gpu.js'
+import { busyJob, kick, managerInfo, workerKey, publicStatus, serverState, startServer, stopServer, tick, touch } from '../gpu.js'
 import { assertId, httpError, intIn, str } from '../util.js'
+import { runSetup, serverBase, setupCommandFor } from '../gpu-setup.js'
 
 const r = Router()
 r.use(requireAdmin)
@@ -36,6 +37,11 @@ const view = s => ({
   failures: s.failures,
   auto: !!s.auto,
   liveUrl: s.liveUrl || '',
+  instanceKey: !!s.instanceKey,
+  lastPushAt: s.lastPushAt || null,
+  setupState: s.setupState || '',
+  setupStage: s.setupStage || '',
+  setupPercent: s.setupPercent || 0,
   createdAt: s.createdAt,
 })
 
@@ -125,10 +131,32 @@ r.post('/import', async (req, res) => {
     vastId, label: str(req.body?.label, 60) || i.label || `vast-${vastId}`, gpuName: i.gpu_name || '', numGpus: i.num_gpus || 1,
     gpuRamGb: i.gpu_ram ? Math.round(i.gpu_ram / 1024) : undefined, cpuRamGb: i.cpu_ram ? Math.round(i.cpu_ram / 1024) : undefined,
     location: i.geolocation || '', pricePerHour: i.dph_total || 0, priority: count + 1,
-    lastStatus: i.actual_status || 'unknown', intendedStatus: i.intended_status || '', createdBy: req.user._id,
+    lastStatus: i.actual_status || 'unknown', intendedStatus: i.intended_status || '', createdBy: req.user._id, instanceKey: true,
+    serverUrl: config.publicUrl || `https://${req.get('host')}`, sshHost: i.ssh_host, sshPort: i.ssh_port,
   })
+  if (srv.lastStatus === 'running') runSetup(srv).catch(() => {}) // starts the install by itself (SSH)
   await audit(req, 'gpu.import', vastId)
-  res.status(201).json({ server: view(srv) })
+  res.status(201).json({ server: view(srv), setup: await setupCommand(req, srv) })
+})
+
+async function setupCommand(req, srv) {
+  return setupCommandFor(srv, (await getSettings()).gpu, serverBase(srv) || `https://${req.get('host')}`)
+}
+
+r.get('/servers/:id/setup', async (req, res) => {
+  const s = await serverOr404(req.params.id)
+  if (!s.instanceKey) throw httpError(400, 'This GPU was rented by the server and sets itself up.')
+  await audit(req, 'gpu.setup_command', s.vastId)
+  res.json({ setup: await setupCommand(req, s) })
+})
+
+r.post('/servers/:id/setup/run', async (req, res) => {
+  const s = await serverOr404(req.params.id)
+  if (!s.instanceKey) throw httpError(400, 'This GPU was rented by the server and sets itself up.')
+  if (s.lastStatus !== 'running') throw httpError(409, 'Start the GPU first: it must be running on Vast.ai.')
+  await audit(req, 'gpu.setup_run', s.vastId)
+  const ok = await runSetup(s, { force: true })
+  res.json({ ok, server: view(s) })
 })
 
 r.put('/servers/:id', async (req, res) => {

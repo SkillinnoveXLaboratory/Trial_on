@@ -78,6 +78,10 @@ class VastClient {
     }
   }
 
+  async attachSsh(id, key) {
+    return this.request('POST', `/api/v0/instances/${encodeURIComponent(id)}/ssh/`, { ssh_key: key })
+  }
+
   async createInstance(offerId, body) {
     const j = await this.request('PUT', `/api/v0/asks/${encodeURIComponent(offerId)}`, body)
     const id = Number(j.new_contract)
@@ -210,6 +214,7 @@ export function rentBody(g, label) {
     `-e WORKER_PORT=${g.workerPort}`,
     `-e WORKER_TOKEN=${config.workerToken}`,
     `-e IDLE_STOP_MINUTES=${Math.max(10, g.idleMinutes + 10)}`,
+    ...(config.publicUrl ? [`-e DRAPE_SERVER=${config.publicUrl}`] : []),
   ].join(' ')
   return {
     image: g.image,

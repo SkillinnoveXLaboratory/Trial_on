@@ -11,7 +11,30 @@ set -u
 D=/root/drape
 mkdir -p "$D"
 exec >>"$D/onstart.log" 2>&1
+exec 9>"$D/.onstart.lock"
+flock -n 9 || { echo "onstart already running, $(date)"; exit 0; }
 echo "=== drape onstart $(date) ==="
+
+# Settings from the setup command (GPU rented in the Vast console) are saved, so every boot reuses them.
+if [ -n "${WORKER_TOKEN:-}" ] && [ -n "${DRAPE_SERVER:-}" ]; then
+  ( umask 077; printf 'export WORKER_TOKEN=%q WORKER_PORT=%q DRAPE_SERVER=%q VAST_ID=%q\n' \
+      "$WORKER_TOKEN" "${WORKER_PORT:-8000}" "$DRAPE_SERVER" "${VAST_ID:-${CONTAINER_ID:-}}" > "$D/env" )
+elif [ -f "$D/env" ]; then
+  . "$D/env"
+fi
+export WORKER_PORT="${WORKER_PORT:-8000}" WORKER_TOKEN="${WORKER_TOKEN:-}" DRAPE_SERVER="${DRAPE_SERVER:-}" VAST_ID="${VAST_ID:-${CONTAINER_ID:-}}"
+
+# A GPU rented in the Vast console runs its own on-start script: hook ours into every boot.
+if [ "${DRAPE_INSTALL_BOOT:-0}" = 1 ]; then
+  cp "$0" "$D/onstart.sh" 2>/dev/null || true
+  LINE="nohup bash $D/onstart.sh >/dev/null 2>&1 &"
+  mkdir -p /etc/vast_boot.d && printf '#!/bin/bash\n%s\n' "$LINE" > /etc/vast_boot.d/90-drape.sh && chmod +x /etc/vast_boot.d/90-drape.sh
+  for f in /workspace/skillinnovex/start.sh /root/onstart.sh; do
+    if [ -d "$(dirname "$f")" ] && ! grep -qs "drape/onstart.sh" "$f"; then echo "$LINE" >> "$f"; fi
+  done
+  grep -qs "drape/onstart.sh" /root/.bashrc || echo "pgrep -f '[d]rape/worker.py' >/dev/null || ($LINE)" >> /root/.bashrc
+  echo "boot hooks installed"
+fi
 SRC="${DRAPE_SRC_URL:-https://raw.githubusercontent.com/SkillinnoveXLaboratory/Trial_on/main/gpu_worker}"
 
 command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl; }

@@ -135,6 +135,16 @@ const gpuServerSchema = new Schema({
   failures: { type: Number, default: 0 },
   auto: { type: Boolean, default: false }, // rented by the auto-rent rule; destroyed and replaced when it fails
   machineId: Number, // Vast machine, so a machine that failed is not rented again
+  instanceKey: { type: Boolean, default: false }, // imported: its worker uses a per-instance key, not WORKER_TOKEN
+  sshHost: String,
+  sshPort: Number,
+  serverUrl: String, // our public URL as seen at import (the setup command reports here)
+  setupState: { type: String, default: '' }, // imported GPUs: connecting | started | failed: ...
+  setupAt: Date,
+  setupTries: { type: Number, default: 0 },
+  setupStage: { type: String, default: '' }, // what the GPU is doing now, from its worker
+  setupPercent: { type: Number, default: 0 },
+  lastPushAt: Date, // last status the worker sent us itself (works without an open port)
   liveUrl: { type: String, default: '' }, // https tunnel to the worker, reported by its heartbeat
   createdBy: ref('User'),
 }, { timestamps: true })
@@ -149,6 +159,9 @@ const autoRentLogSchema = new Schema({
 }, { timestamps: true })
 autoRentLogSchema.index({ createdAt: 1 }, { expireAfterSeconds: 7 * 86400 })
 export const AutoRentLog = model('AutoRentLog', autoRentLogSchema)
+
+// Server-held keys (the SSH key it adds to imported GPUs to start their setup).
+export const KeyStore = model('KeyStore', new Schema({ _id: String, private: String, public: String }, { timestamps: true }))
 
 /* ---------- settings (single document) ---------- */
 const settingsSchema = new Schema({

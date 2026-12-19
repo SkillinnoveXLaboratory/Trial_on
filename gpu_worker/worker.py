@@ -41,6 +41,8 @@ TOKEN = os.environ.get("WORKER_TOKEN", "")
 IDLE_STOP_MINUTES = float(os.environ.get("IDLE_STOP_MINUTES", "15"))
 STUDIO = os.environ.get("STUDIO_URL", "http://127.0.0.1:7997")
 CLOUDFLARED = os.environ.get("CLOUDFLARED", "/root/drape/cloudflared")
+SERVER = os.environ.get("DRAPE_SERVER", "").rstrip("/")  # set: report in to the server (no open port needed)
+VAST_ID = os.environ.get("VAST_ID") or os.environ.get("CONTAINER_ID") or ""
 TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 
 app = FastAPI(title="drape-gpu-worker", docs_url=None, redoc_url=None, openapi_url=None)
@@ -157,9 +159,75 @@ def watchdog():
         state["deadline"] = now + (600 if stop_self("no heartbeat from the Drape server and nobody streaming") else 300)
 
 
+def push_loop():
+    """Reports our status to the Drape server every 15 s; its answer sets the self-stop deadline."""
+    while True:
+        if SERVER and VAST_ID.isdigit():
+            try:
+                body = dict(status(), vast_id=int(VAST_ID))
+                req = urllib.request.Request(
+                    f"{SERVER}/api/gpu/worker", data=json.dumps(body).encode(), method="POST",
+                    headers={"Content-Type": "application/json", "X-Worker-Token": TOKEN, "User-Agent": "drape-worker"},
+                )
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    secs = float(json.loads(r.read().decode() or "{}").get("stop_after_seconds", 0))
+                if secs > 0:
+                    state["deadline"] = time.time() + max(60.0, min(secs, 24 * 3600.0))
+            except Exception as e:  # server asleep or unreachable: the watchdog deadline still applies
+                log("push failed", type(e).__name__, str(e)[:120])
+        time.sleep(15)
+
+
+# ---------------------------------------------------------------- install progress (shown in the Admin Panel)
+STAGE_FILE = os.environ.get("DRAPE_STAGE_FILE", "/root/drape/stage")
+WEIGHTS_DIR = "/root/wearact_live/WearAct/weights"
+WEIGHTS_GB = 30.0  # Wan2.2-TI2V-5B base + WearAct-480p, about 30 GB in total
+STAGES = [  # (start of the stage text written by live_demo.sh, percent when it begins)
+    ("GPU", 2), ("System packages", 4), ("Python", 7), ("WearAct code", 10), ("PyTorch", 13),
+    ("Weights", 25), ("Drape patches", 88), ("Starting", 92), ("Waiting", 94), ("READY", 99),
+]
+_progress = {"at": 0.0, "value": {}}
+
+
+def dir_gb(path: str) -> float:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total / 1e9
+
+
+def setup_info() -> dict:
+    if time.time() - _progress["at"] < 10:
+        return _progress["value"]
+    try:
+        with open(STAGE_FILE, encoding="utf-8", errors="replace") as f:
+            stage = f.read().strip()
+    except OSError:
+        stage = "Installing"
+    percent = 1
+    for prefix, pct in STAGES:
+        if stage.startswith(prefix):
+            percent = pct
+    if stage.startswith("Weights"):
+        gb = dir_gb(WEIGHTS_DIR)
+        percent = 25 + int(min(1.0, gb / WEIGHTS_GB) * 62)
+        stage = f"Downloading the model: {gb:.1f} of ~{WEIGHTS_GB:.0f} GB"
+    elif stage.startswith("Waiting") or stage.startswith("READY"):
+        stage = "Loading the model on the GPU"
+    elif stage.startswith("PyTorch"):
+        stage = "Installing PyTorch"
+    _progress["at"], _progress["value"] = time.time(), {"stage": stage[:100], "percent": percent}
+    return _progress["value"]
+
+
 # ---------------------------------------------------------------- routes
 def status():
     return {
+        "setup": {"stage": "Ready", "percent": 100} if ready() else setup_info(),
         "ready": ready(),
         "loading": not state["studio_loaded"],
         "active": state["active"],
@@ -234,6 +302,6 @@ if __name__ == "__main__":
     if len(TOKEN) < 24:
         log("WORKER_TOKEN is missing or shorter than 24 characters; refusing to start")
         sys.exit(1)
-    for fn in (tunnel_loop, probe_loop, watchdog):
+    for fn in (tunnel_loop, probe_loop, watchdog, push_loop):
         threading.Thread(target=fn, daemon=True).start()
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="warning")

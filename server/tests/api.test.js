@@ -2,10 +2,13 @@
 //   npm test
 import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHmac as hmacFor } from 'node:crypto'
 
 process.env.NODE_ENV = 'test'
 process.env.JWT_SECRET = 'test-secret-test-secret-test-secret-123456'
 process.env.WORKER_TOKEN = 'worker-token-for-tests-1234567890'
+// WORKER_TOKEN for rented GPUs, or an imported GPU's own key (any instance id: the fake worker does not know it)
+const validWorkerKey = k => k === process.env.WORKER_TOKEN || /^[a-f0-9]{64}$/.test(k || '')
 process.env.MONGOMS_VERSION ??= '7.0.24'
 
 const { MongoMemoryServer } = await import('mongodb-memory-server')
@@ -19,6 +22,9 @@ const { hashPassword } = await import('../src/auth.js')
 const { clearSettingsCache } = await import('../src/services.js')
 const { setVastClient, normaliseOffers } = await import('../src/vast.js')
 const gpu = await import('../src/gpu.js')
+const gpuSetup = await import('../src/gpu-setup.js')
+const sshRuns = [] // the SSH step is faked: [vastId, command]
+gpuSetup.setSshImpl(async (srv, command) => { sshRuns.push([srv.vastId, command]) })
 
 let server
 let base
@@ -295,7 +301,7 @@ describe('GPU manager (Vast.ai)', () => {
     workerCalls = []
     gpu.setWorkerFetch(async (url, init) => {
       workerCalls.push(url)
-      assert.equal(init.headers['X-Worker-Token'], process.env.WORKER_TOKEN)
+      assert.ok(validWorkerKey(init.headers['X-Worker-Token'], url))
       const host = new URL(url).host
       if (url.endsWith('/heartbeat')) return new Response(JSON.stringify({ ready: workerReady.has(host), busy: false }), { headers: { 'content-type': 'application/json' } })
       if (url.endsWith('/tryon')) {
@@ -566,7 +572,7 @@ describe('Live try-on with auto-rented GPUs', () => {
     setVastClient(fake)
     gpu.setWorkerFetch(async (url, init) => {
       const host = new URL(url).host
-      assert.equal(init.headers['X-Worker-Token'], process.env.WORKER_TOKEN)
+      assert.ok(validWorkerKey(init.headers['X-Worker-Token'], url))
       const up = ready.has(host)
       return new Response(JSON.stringify({ ready: up, loading: !up, active: 0, live_url: up ? TUNNEL(host) : '' }), { headers: { 'content-type': 'application/json' } })
     })
@@ -709,5 +715,39 @@ describe('Live try-on with auto-rented GPUs', () => {
     assert.equal((await api('PUT', '/api/admin/settings', { token: adminToken, body: { gpu: { gpuNames: ['RTX;rm -rf'] } } })).status, 400)
     const ov = await api('GET', '/api/admin/gpu/overview', { token: adminToken })
     assert.equal(ov.data.servers.every(s => s.auto), true)
+  })
+
+  test('a GPU rented in the Vast console works after import + setup command, without an open port', async () => {
+    fake.instances.set(9001, { id: 9001, actual_status: 'running', intended_status: 'running', gpu_name: 'RTX 5090', num_gpus: 1, gpu_ram: 32607, dph_total: 0.5, ports: {}, public_ipaddr: '1.2.3.4' })
+    const imp = await api('POST', '/api/admin/gpu/import', { token: adminToken, body: { vastId: 9001 } })
+    assert.equal(imp.status, 201, JSON.stringify(imp.data))
+    const cmd = imp.data.setup
+    assert.match(cmd, /VAST_ID=9001 /)
+    assert.match(cmd, /DRAPE_SERVER=https?:\/\//)
+    assert.match(cmd, /DRAPE_INSTALL_BOOT=1/)
+    assert.ok(!cmd.includes(process.env.WORKER_TOKEN)) // only this GPU's own key
+    const key = cmd.match(/WORKER_TOKEN=([a-f0-9]{64})/)[1]
+    assert.equal(key, hmacFor('sha256', process.env.WORKER_TOKEN).update('gpu:9001').digest('hex'))
+    assert.equal((await api('GET', `/api/admin/gpu/servers/${imp.data.server._id}/setup`, { token: adminToken })).data.setup, cmd)
+    await waitFor(async () => (await GpuServer.findOne({ vastId: 9001 })).setupState === 'started') // install started by itself over SSH
+    assert.deepEqual(sshRuns.filter(x => x[0] === 9001).map(x => x[1]), [cmd])
+
+    const push = (k, body) => fetch(`${base}/api/gpu/worker`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': k }, body: JSON.stringify(body) })
+    assert.equal((await push(process.env.WORKER_TOKEN, { vast_id: 9001, ready: true })).status, 401) // wrong key for this GPU
+    assert.equal((await push(key, { vast_id: 9002, ready: true })).status, 401) // unknown GPU
+    const mid = await push(key, { vast_id: 9001, ready: false, loading: true, setup: { stage: 'Downloading the model: 12.0 of ~30 GB', percent: 50 } })
+    assert.equal(mid.status, 200)
+    const prog = (await api('GET', '/api/admin/gpu/overview', { token: adminToken })).data.servers.find(x => x.vastId === 9001)
+    assert.equal(prog.setupPercent, 50)
+    assert.match(prog.setupStage, /12\.0 of/)
+    const ok = await push(key, { vast_id: 9001, ready: true, live_url: 'https://abc-def.trycloudflare.com' })
+    assert.equal(ok.status, 200)
+    assert.ok((await ok.json()).stop_after_seconds > 0)
+    let srv = await GpuServer.findOne({ vastId: 9001 })
+    assert.equal(srv.healthy, true)
+    assert.equal(srv.liveUrl, 'https://abc-def.trycloudflare.com')
+    await gpu.tick() // no port: the server does not try to reach it and keeps it healthy
+    srv = await GpuServer.findOne({ vastId: 9001 })
+    assert.equal(srv.healthy, true)
   })
 })

@@ -335,6 +335,7 @@ export default function Gpu() {
   const [imp, setImp] = useState({ vastId: "", label: "" });
   const [destroy, setDestroy] = useState(null);
   const [forceStop, setForceStop] = useState(null);
+  const [setup, setSetup] = useState(null);
   const inv = ["/admin/gpu/overview", "/gpu/status", "/admin/stats"];
 
   const refresh = useAction(() => api("/admin/gpu/refresh", { method: "POST", timeout: 90000 }), { invalidate: inv, onSuccess: () => toast("Synced with Vast.ai"), onError: (err) => toast(err.message, "error") });
@@ -344,12 +345,14 @@ export default function Gpu() {
     onSuccess: (out) => { toast(`Stopping ${out.server.label}`); setForceStop(null); },
     onError: (err, vars) => (err.code === "GPU_BUSY" ? setForceStop(vars.s) : toast(err.message, "error")),
   });
+  const showSetup = useAction((s) => api(`/admin/gpu/servers/${s._id}/setup`), { onSuccess: (out, s) => setSetup({ label: s.label, command: out.setup }), onError: (err) => toast(err.message, "error") });
+  const runSetup = useAction((s) => api(`/admin/gpu/servers/${s._id}/setup/run`, { method: "POST", timeout: 120000 }), { invalidate: inv, onSuccess: (out) => toast(out.ok ? "Setup started on the GPU" : "Could not start the setup. See the status line.", out.ok ? "success" : "error"), onError: (err) => toast(err.message, "error") });
   const update = useAction(({ s, body }) => api(`/admin/gpu/servers/${s._id}`, { method: "PUT", body }), { invalidate: inv, onError: (err) => toast(err.message, "error") });
   const remove = useAction((s) => api(`/admin/gpu/servers/${s._id}`, { method: "DELETE", body: { confirm: s.vastId } }), {
     invalidate: inv, onSuccess: () => { toast("Instance destroyed on Vast.ai"); setDestroy(null); }, onError: (err) => toast(err.message, "error"),
   });
   const doImport = useAction((body) => api("/admin/gpu/import", { method: "POST", body }), {
-    invalidate: inv, onSuccess: () => { toast("Instance added to the pool"); setImporting(false); setImp({ vastId: "", label: "" }); }, onError: (err) => toast(err.message, "error"),
+    invalidate: inv, onSuccess: () => { toast("GPU added. The setup starts by itself; watch its progress in the pool."); setImporting(false); setImp({ vastId: "", label: "" }); }, onError: (err) => toast(err.message, "error"),
   });
 
   const header = (
@@ -406,6 +409,17 @@ export default function Gpu() {
                 key: "state", label: "Status", render: (s) => (
                   <div>
                     <Badge status={s.state}>{STATE_TEXT[s.state] || s.state}</Badge>
+                    {s.state !== "ready" && s.state !== "off" && s.setupStage && (
+                      <div className="mt-1.5 w-44" title={s.setupStage}>
+                        <div className="h-1.5 rounded-full bg-gray-100 overflow-hidden"><div className="h-full bg-blue-500 transition-all" style={{ width: `${Math.max(3, s.setupPercent)}%` }} /></div>
+                        <p className="text-[10px] text-blue-600 mt-0.5 truncate">{s.setupPercent}% · {s.setupStage}</p>
+                      </div>
+                    )}
+                    {s.instanceKey && s.state !== "ready" && !s.setupStage && s.setupState && (
+                      <p className={`text-[10px] mt-1 max-w-[14rem] truncate ${s.setupState.startsWith("failed") ? "text-rose-500" : "text-blue-600"}`} title={s.setupState}>
+                        {s.setupState === "connecting" ? "Connecting to start the setup…" : s.setupState === "started" ? "Setup started, waiting for the GPU to report…" : `Setup ${s.setupState}`}
+                      </p>
+                    )}
                     <p className="text-[10px] text-gray-400 mt-1 max-w-[14rem] truncate" title={s.statusMsg}>Vast: {s.vastStatus || "—"}{s.liveUrl ? " · live link up" : ""}{s.busyJob ? " · job running" : ""}{s.failures ? ` · ${s.failures} failure${s.failures > 1 ? "s" : ""}` : ""}</p>
                   </div>
                 ),
@@ -427,6 +441,8 @@ export default function Gpu() {
                 key: "more", label: "", className: "text-right", render: (s) => (
                   <div className="flex justify-end gap-1">
                     {s.failures > 0 && <button type="button" className="p-1.5 text-gray-400 hover:text-blue-600" title="Reset failures" onClick={() => update.mutate({ s, body: { resetFailures: true } })}><i className="fa-solid fa-heart-pulse text-xs" /></button>}
+                    {s.instanceKey && <button type="button" className="p-1.5 text-gray-400 hover:text-blue-600 disabled:opacity-40" title="Run the setup on this GPU now" disabled={runSetup.isPending} onClick={() => runSetup.mutate(s)}><i className={`fa-solid ${runSetup.isPending && runSetup.variables?._id === s._id ? "fa-circle-notch fa-spin" : "fa-download"} text-xs`} /></button>}
+                    {s.instanceKey && <button type="button" className="p-1.5 text-gray-400 hover:text-blue-600" title="Setup command" onClick={() => showSetup.mutate(s)}><i className="fa-solid fa-terminal text-xs" /></button>}
                     <button type="button" className="p-1.5 text-gray-400 hover:text-rose-500" title="Destroy on Vast.ai" onClick={() => setDestroy(s)}><i className="fa-solid fa-trash text-xs" /></button>
                   </div>
                 ),
@@ -451,9 +467,21 @@ export default function Gpu() {
         open={importing} title="Import a Vast.ai instance" onClose={() => setImporting(false)}
         footer={<><button type="button" className="btn-light" onClick={() => setImporting(false)}>Cancel</button><button type="button" className="btn-primary" disabled={!/^\d+$/.test(imp.vastId) || doImport.isPending} onClick={() => doImport.mutate({ vastId: Number(imp.vastId), label: imp.label.trim() || undefined })}>{doImport.isPending && <i className="fa-solid fa-circle-notch fa-spin" />}Import</button></>}
       >
-        <p className="text-xs text-gray-500 mb-4 leading-relaxed">For an instance you rented in the Vast.ai console. It must run the Drape worker (gpu_worker/onstart.sh) with the same WORKER_TOKEN and expose port {d.gpu.workerPort}.</p>
+        <p className="text-xs text-gray-500 mb-4 leading-relaxed">For a GPU you rented in the Vast.ai console (any template). After importing, the server connects to it and starts the setup by itself: it installs the Drape worker and WearAct (about 20 min the first time) and you can watch the progress in the pool. If it cannot connect, the terminal button shows a one-line command to paste in the GPU’s terminal instead. No open port is needed.</p>
         <Field label="Instance id"><input className="input" value={imp.vastId} onChange={(e) => setImp((x) => ({ ...x, vastId: e.target.value.replace(/\D/g, "") }))} placeholder="e.g. 66188907" /></Field>
         <Field label="Name (optional)" className="mt-3"><input className="input" value={imp.label} onChange={(e) => setImp((x) => ({ ...x, label: e.target.value }))} maxLength={60} /></Field>
+      </Modal>
+      <Modal
+        open={!!setup} title={`Set up ${setup?.label || "the GPU"}`} onClose={() => setSetup(null)}
+        footer={<><button type="button" className="btn-light" onClick={() => setSetup(null)}>Close</button><button type="button" className="btn-primary" onClick={() => navigator.clipboard.writeText(setup.command).then(() => toast("Copied"), () => toast("Copy failed: select the text and copy it", "error"))}><i className="fa-regular fa-copy" /> Copy</button></>}
+      >
+        <ol className="text-xs text-gray-600 space-y-1 mb-3 list-decimal pl-4">
+          <li>In the Vast.ai console, press <b>Open</b> on this instance, then open a <b>Terminal</b> (or connect with SSH).</li>
+          <li>Paste this one line and press Enter. It runs in the background.</li>
+          <li>Wait about 20 minutes (first time). The status here turns <b>Ready</b> with “live link up”.</li>
+        </ol>
+        <textarea readOnly className="input font-mono text-[11px] h-32" value={setup?.command || ""} onFocus={(e) => e.target.select()} />
+        <p className="text-[11px] text-amber-600 mt-2"><i className="fa-solid fa-shield-halved" /> Contains this GPU’s own key. Do not share it.</p>
       </Modal>
       <ConfirmDialog
         open={!!destroy} title="Destroy this GPU instance?" tone="danger" busy={remove.isPending} typeToConfirm={destroy?.vastId}

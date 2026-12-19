@@ -9,12 +9,14 @@
 //  • Working hours schedule and a master switch (auto / on / off) set from the Admin Panel.
 //  • Heartbeat   – every tick tells each running worker when to stop itself, so a GPU is never left running
 //                  if this server sleeps or crashes (Render free tier sleeps after 15 min).
+import crypto from 'node:crypto'
 import { config } from './config.js'
 import { AutoRentLog, Blob as BlobDoc, GpuServer, Job, Product } from './models.js'
 import { addCredits, getSettings, refundGuestQuota } from './services.js'
 import { autoRentCandidates, autoRentQuery, rentBody, vast, vastConfigured } from './vast.js'
 import { loadGarmentImage } from './garments.js'
 import { buildVideoPrompt, httpError } from './util.js'
+import { autoSetup } from './gpu-setup.js'
 
 const DEAD = new Set(['exited', 'offline', 'unknown', 'destroyed'])
 const START_GRACE_MS = 3 * 60_000 // Vast may still report "exited" just after a start command
@@ -44,11 +46,25 @@ const state = {
 let workerFetchImpl = (url, init) => fetch(url, init)
 export function setWorkerFetch(fn) { workerFetchImpl = fn } // tests only
 
+// The key a worker trusts: WORKER_TOKEN for GPUs we rented, a per-instance key derived from it for imported
+// ones (their setup command shows the key, so a leak exposes one GPU, never WORKER_TOKEN itself).
+export function workerKey(srv) {
+  if (!srv.instanceKey) return config.workerToken
+  return crypto.createHmac('sha256', config.workerToken).update(`gpu:${srv.vastId}`).digest('hex')
+}
+// Install / load progress the worker reports: { stage, percent }
+function progressOf(j, ready) {
+  if (ready) return { setupStage: 'Ready', setupPercent: 100, setupTries: 0 }
+  const p = j?.setup || {}
+  return { setupStage: String(p.stage || (j?.loading ? 'Loading the model' : '')).slice(0, 120), setupPercent: Math.max(0, Math.min(99, Math.round(Number(p.percent) || 0))) }
+}
+export const pushRecent = srv => srv.lastPushAt && Date.now() - new Date(srv.lastPushAt).getTime() < 60_000
+
 function workerFetch(srv, path, init = {}, timeout = 6000) {
   if (!srv.publicIp || !srv.workerPort) return Promise.reject(new Error('Worker address unknown'))
   return workerFetchImpl(`http://${srv.publicIp}:${srv.workerPort}${path}`, {
     ...init,
-    headers: { 'X-Worker-Token': config.workerToken, ...(init.headers || {}) },
+    headers: { 'X-Worker-Token': workerKey(srv), ...(init.headers || {}) },
     signal: AbortSignal.timeout(timeout),
   })
 }
@@ -129,6 +145,8 @@ async function refresh(settings) {
         cpuRamGb: i.cpu_ram ? Math.round(i.cpu_ram / 1024) : srv.cpuRamGb,
         location: i.geolocation || srv.location,
         pricePerHour: i.dph_total ?? srv.pricePerHour,
+        sshHost: i.ssh_host || srv.sshHost,
+        sshPort: i.ssh_port || srv.sshPort,
       })
       if (srv.lastStatus !== 'running') { srv.healthy = false; srv.liveUrl = '' }
     }
@@ -139,6 +157,7 @@ async function refresh(settings) {
 }
 
 async function heartbeat(srv, stopAfterSeconds) {
+  if (!srv.workerPort && pushRecent(srv)) return // no open port: the worker reports in itself (workerPush)
   try {
     const r = await workerFetch(srv, '/heartbeat', {
       method: 'POST',
@@ -148,12 +167,14 @@ async function heartbeat(srv, stopAfterSeconds) {
     const j = await r.json().catch(() => ({}))
     srv.healthy = r.ok && j.ready === true
     srv.liveUrl = /^https:\/\/[a-z0-9.-]+$/i.test(j.live_url || '') ? j.live_url : ''
+    Object.assign(srv, progressOf(j, srv.healthy))
     if (j.active > 0) touch() // someone is streaming right now
   } catch {
+    if (pushRecent(srv)) return
     srv.healthy = false
   }
   if (srv.healthy) { srv.lastHealthyAt = new Date(); srv.failures = 0 }
-  await GpuServer.updateOne({ _id: srv._id }, { healthy: srv.healthy, lastHealthyAt: srv.lastHealthyAt, failures: srv.failures, liveUrl: srv.liveUrl || '' })
+  await GpuServer.updateOne({ _id: srv._id }, { healthy: srv.healthy, lastHealthyAt: srv.lastHealthyAt, failures: srv.failures, liveUrl: srv.liveUrl || '', setupStage: srv.setupStage || '', setupPercent: srv.setupPercent || 0 })
 }
 
 export async function startServer(srv, why = 'manual') {
@@ -255,6 +276,21 @@ async function ensureOne(servers, why, g) {
   } else {
     state.lastError = pool.length ? 'No GPU server could be started. Check the pool in the Admin Panel.' : 'No enabled GPU server in the pool'
   }
+}
+
+// A worker reporting in itself (POST /api/gpu/worker): needed when the GPU has no open port (rented in the Vast console).
+export async function workerPush(vastId, token, body = {}) {
+  const srv = await GpuServer.findOne({ vastId, lastStatus: { $ne: 'destroyed' } })
+  if (!srv || !config.workerToken) return null
+  const want = Buffer.from(workerKey(srv))
+  const got = Buffer.from(String(token || ''))
+  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return null
+  const ready = body.ready === true && srv.lastStatus === 'running'
+  const liveUrl = ready && /^https:\/\/[a-z0-9.-]+$/i.test(body.live_url || '') ? body.live_url : ''
+  const upd = { healthy: ready, liveUrl, lastPushAt: new Date(), ...progressOf(body, ready), ...(ready ? { lastHealthyAt: new Date(), failures: 0 } : {}) }
+  await GpuServer.updateOne({ _id: srv._id }, upd)
+  if (Number(body.active) > 0) touch()
+  return { stop_after_seconds: srv.intendedStatus === 'stopped' ? 60 : (state.stopAfter || 900) }
 }
 
 // A ready server for a live session (healthy worker with a public tunnel).
@@ -368,6 +404,8 @@ export async function tick() {
 
     // heartbeat: tell each running worker when to stop itself if it hears nothing more from us
     const stopAfter = forcedOn ? 3600 : Math.max(120, Math.round((idleLimit - idleFor) / 1000) + 300)
+    state.stopAfter = stopAfter
+    autoSetup(servers, pushRecent)
     for (const s of servers.filter(x => x.lastStatus === 'running')) await heartbeat(s, stopAfter)
 
     if (g.power === 'off') {

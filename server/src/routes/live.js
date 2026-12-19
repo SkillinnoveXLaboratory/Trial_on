@@ -14,17 +14,25 @@ import { config } from '../config.js'
 import { Job } from '../models.js'
 import { guestId, optionalUser } from '../auth.js'
 import { debitCredits, getSettings, guestUsage, useGuestQuota } from '../services.js'
-import { liveServer, publicStatus, touch, wake } from '../gpu.js'
+import { liveServer, publicStatus, touch, wake, workerKey, workerPush } from '../gpu.js'
 import { loadGarmentImage } from '../garments.js'
 import { assertId, buildVideoPrompt, httpError, rateLimit } from '../util.js'
 import { productFor } from './tryon.js'
 
 const r = Router()
+
+// GPU workers report their status here (no user login; the worker key is checked).
+r.post('/gpu/worker', async (req, res) => {
+  const vastId = Number(req.body?.vast_id)
+  const out = Number.isSafeInteger(vastId) && vastId > 0 ? await workerPush(vastId, req.get('x-worker-token'), req.body) : null
+  if (!out) throw httpError(401, 'Unknown GPU or wrong key')
+  res.json(out)
+})
 const sha = s => crypto.createHash('sha256').update(String(s)).digest('hex')
 
 // wss token the GPU worker checks: <sessionId>.<expiry unix s>.<HMAC with WORKER_TOKEN>
-export function streamToken(sessionId, exp) {
-  const sig = crypto.createHmac('sha256', config.workerToken).update(`${sessionId}.${exp}`).digest('base64url')
+export function streamToken(sessionId, exp, key = config.workerToken) {
+  const sig = crypto.createHmac('sha256', key).update(`${sessionId}.${exp}`).digest('base64url')
   return `${sessionId}.${exp}.${sig}`
 }
 
@@ -121,7 +129,7 @@ r.post('/live/:id/start', rateLimit({ windowMs: 60_000, max: 10, key: req => `ls
   }
   touch()
   const end = endsAt(job, s.liveMinutes)
-  const token = streamToken(String(job._id), Math.floor(end.getTime() / 1000))
+  const token = streamToken(String(job._id), Math.floor(end.getTime() / 1000), workerKey(server))
   res.json({
     ws: `${server.liveUrl.replace(/^https:/, 'wss:')}/ws?t=${encodeURIComponent(token)}`,
     endsAt: end,

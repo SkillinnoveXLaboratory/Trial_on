@@ -19,7 +19,8 @@
     "express": "^5.1.0",
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^8.24.15",
-    "multer": "^2.5.0"
+    "multer": "^2.5.0",
+    "ssh2": "^1.17.0"
   },
   "devDependencies": {
     "mongodb-memory-server": "^10.4.3"
