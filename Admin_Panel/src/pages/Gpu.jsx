@@ -181,14 +181,14 @@ function AutoRentCard({ gpu, renting }) {
 function RulesCard({ gpu }) {
   const toast = useToast();
   const [f, setF] = useState(null);
-  const sig = JSON.stringify([gpu.maxPricePerHour, gpu.minGpuRamGb, gpu.minCpuRamGb, gpu.minReliability, gpu.minCuda, gpu.diskGb, gpu.excludeCountries, gpu.image, gpu.onstartUrl, gpu.workerPort]);
+  const sig = JSON.stringify([gpu.maxPricePerHour, gpu.minGpuRamGb, gpu.minCpuRamGb, gpu.minReliability, gpu.minCuda, gpu.diskGb, gpu.excludeCountries, gpu.image, gpu.onstartUrl, gpu.workerPort, gpu.templateHash]);
   useEffect(() => {
-    const [maxPricePerHour, minGpuRamGb, minCpuRamGb, minReliability, minCuda, diskGb, excludeCountries, image, onstartUrl, workerPort] = JSON.parse(sig);
+    const [maxPricePerHour, minGpuRamGb, minCpuRamGb, minReliability, minCuda, diskGb, excludeCountries, image, onstartUrl, workerPort, templateHash] = JSON.parse(sig);
     const gpu = { maxPricePerHour, minGpuRamGb, minCpuRamGb, minReliability, minCuda, diskGb, excludeCountries, image, onstartUrl, workerPort };
     setF({
       maxPricePerHour: String(gpu.maxPricePerHour), minGpuRamGb: String(gpu.minGpuRamGb), minCpuRamGb: String(gpu.minCpuRamGb),
       minReliability: String(gpu.minReliability), minCuda: String(gpu.minCuda), diskGb: String(gpu.diskGb),
-      excludeCountries: (gpu.excludeCountries || []).join(", "), image: gpu.image, onstartUrl: gpu.onstartUrl, workerPort: String(gpu.workerPort),
+      excludeCountries: (gpu.excludeCountries || []).join(", "), image: gpu.image, onstartUrl: gpu.onstartUrl, workerPort: String(gpu.workerPort), templateHash: templateHash || "",
     });
   }, [sig]);
   const save = useAction((body) => api("/admin/settings", { method: "PUT", body: { gpu: body } }), {
@@ -200,7 +200,7 @@ function RulesCard({ gpu }) {
   const set = (k) => (e) => setF((x) => ({ ...x, [k]: e.target.value }));
   const submit = () => save.mutate({
     maxPricePerHour: Number(f.maxPricePerHour), minGpuRamGb: Number(f.minGpuRamGb), minCpuRamGb: Number(f.minCpuRamGb), minReliability: Number(f.minReliability),
-    minCuda: Number(f.minCuda), diskGb: Number(f.diskGb), excludeCountries: f.excludeCountries, image: f.image.trim(), onstartUrl: f.onstartUrl.trim(), workerPort: Number(f.workerPort),
+    minCuda: Number(f.minCuda), diskGb: Number(f.diskGb), excludeCountries: f.excludeCountries, image: f.image.trim(), onstartUrl: f.onstartUrl.trim(), workerPort: Number(f.workerPort), templateHash: f.templateHash.trim(),
   });
   return (
     <Card title="WearAct rental rules" className="col-span-12 lg:col-span-6" actions={<button type="button" className="btn-primary" disabled={save.isPending} onClick={submit}>{save.isPending && <i className="fa-solid fa-circle-notch fa-spin" />}Save</button>}>
@@ -213,6 +213,7 @@ function RulesCard({ gpu }) {
         <Field label="Min CUDA"><input className="input" type="number" step="0.1" value={f.minCuda} onChange={set("minCuda")} /></Field>
         <Field label="Disk (GB)"><input className="input" type="number" value={f.diskGb} onChange={set("diskGb")} /></Field>
         <Field label="Skip countries" className="col-span-2 sm:col-span-3" hint="2-letter codes, comma separated"><input className="input" value={f.excludeCountries} onChange={set("excludeCountries")} /></Field>
+        <Field label="Vast template (optional)" className="col-span-2 sm:col-span-3" hint="Paste your template link or hash id from Vast → Templates. New GPUs are rented with it (the Drape setup and key are added automatically). Empty = use the Docker image below."><input className="input" value={f.templateHash} onChange={set("templateHash")} placeholder="e.g. https://cloud.vast.ai/?template_id=…" /></Field>
         <Field label="Docker image" className="col-span-2"><input className="input" value={f.image} onChange={set("image")} /></Field>
         <Field label="Worker port"><input className="input" type="number" value={f.workerPort} onChange={set("workerPort")} /></Field>
         <Field label="Start script URL (onstart.sh)" className="col-span-2 sm:col-span-3"><input className="input" value={f.onstartUrl} onChange={set("onstartUrl")} /></Field>

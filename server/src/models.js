@@ -197,6 +197,7 @@ const settingsSchema = new Schema({
     minCuda: { type: Number, default: 12.8 },
     excludeCountries: { type: [String], default: ['CN', 'HK'] },
     diskGb: { type: Number, default: 60 },
+    templateHash: { type: String, default: '' }, // optional Vast template (its hash id): rents use it, with our env + on-start
     image: { type: String, default: 'vastai/pytorch:cuda-13.0.3-auto' }, // Vast's recommended image: most hosts have it cached
     workerPort: { type: Number, default: 8000 },
     onstartUrl: { type: String, default: 'https://raw.githubusercontent.com/SkillinnoveXLaboratory/Trial_on/main/gpu_worker/onstart.sh' },

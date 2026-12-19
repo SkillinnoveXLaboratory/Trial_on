@@ -217,6 +217,7 @@ export function rentBody(g, label) {
     ...(config.publicUrl ? [`-e DRAPE_SERVER=${config.publicUrl}`] : []),
   ].join(' ')
   return {
+    ...(g.templateHash ? { template_hash_id: g.templateHash } : {}),
     image: g.image,
     disk: g.diskGb,
     runtype: 'ssh_direct',

@@ -418,6 +418,11 @@ r.put('/settings', async (req, res) => {
     if (list.some(c => !/^[A-Z]{2}$/.test(c))) throw httpError(400, 'Countries must be 2-letter codes like CN, HK')
     set['gpu.excludeCountries'] = [...new Set(list)]
   }
+  if (g.templateHash !== undefined) {
+    const v = str(g.templateHash, 80).replace(/^.*template_id=/, '').replace(/[&#].*$/, '')
+    if (v && !/^[A-Za-z0-9_-]{8,64}$/.test(v)) throw httpError(400, 'Template: paste the template hash id (or the template link from the Vast console)')
+    set['gpu.templateHash'] = v
+  }
   if (g.image !== undefined) {
     const v = str(g.image, 200)
     if (!/^[a-z0-9._/:@-]+$/i.test(v)) throw httpError(400, 'Docker image name is not valid')

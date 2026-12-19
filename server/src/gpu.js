@@ -21,6 +21,7 @@ import { autoSetup } from './gpu-setup.js'
 const DEAD = new Set(['exited', 'offline', 'unknown', 'destroyed'])
 const START_GRACE_MS = 3 * 60_000 // Vast may still report "exited" just after a start command
 const START_TIMEOUT_MS = 45 * 60_000 // first boot on a new machine installs WearAct + weights (~15 min)
+const PULL_TIMEOUT_MS = 15 * 60_000 // Vast "loading" (image download) on a new machine
 const RESUME_TIMEOUT_MS = 8 * 60_000 // a server that was ready before loads in ~2.5 min; longer = its GPU is gone
 const LIVE_PING_MS = 60_000 // a live page pings every ~20 s; older = the customer left
 const JOB_WAIT_MS = 30 * 60_000
@@ -241,10 +242,13 @@ async function ensureOne(servers, why, g) {
   for (const s of pool) {
     const st = serverState(s)
     const limit = s.lastHealthyAt ? RESUME_TIMEOUT_MS : START_TIMEOUT_MS
-    const stuck = st === 'starting' && s.lastStartAt && Date.now() - new Date(s.lastStartAt).getTime() > limit
+    const since = s.lastStartAt ? Date.now() - new Date(s.lastStartAt).getTime() : 0
+    // A new machine still downloading the Docker image after 15 min has a slow link: try another one.
+    const slowPull = s.auto && !s.lastHealthyAt && ['loading', 'created', 'scheduling'].includes(s.lastStatus) && since > PULL_TIMEOUT_MS
+    const stuck = (st === 'starting' && since > limit) || slowPull
     if (st === 'offline' || stuck) {
       s.failures = (s.failures || 0) + 1
-      s.statusMsg = stuck ? 'Did not become ready in time' : `Vast reports ${s.lastStatus}${s.statusMsg ? ': ' + s.statusMsg : ''}`.slice(0, 300)
+      s.statusMsg = slowPull ? 'Docker image download too slow on this machine' : stuck ? 'Did not become ready in time' : `Vast reports ${s.lastStatus}${s.statusMsg ? ': ' + s.statusMsg : ''}`.slice(0, 300)
       await GpuServer.updateOne({ _id: s._id }, { failures: s.failures, statusMsg: s.statusMsg })
       if (s.auto && g?.autoRent) { await retire(s, s.statusMsg); continue }
       try { await stopServer(s, 'failover') } catch { /* already down */ }
