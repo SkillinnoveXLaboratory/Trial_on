@@ -33,6 +33,13 @@
   .actions { display: flex; gap: 10px; margin-top: 12px; }
   .actions button { flex: 1; height: 48px; border-radius: 16px; border: 0; font-weight: 800; font-size: 14px; background: #fff; color: var(--ink); }
   .actions button.ghost { background: transparent; color: #fff; border: 1.5px solid var(--line); }
+  .strip { display: flex; gap: 10px; overflow-x: auto; padding: 4px 2px 12px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .strip::-webkit-scrollbar { display: none; }
+  .strip button { flex: none; width: 64px; padding: 0; border: 0; background: none; color: #fff; text-align: center; }
+  .strip img { width: 64px; height: 84px; object-fit: cover; border-radius: 14px; border: 2px solid var(--line); background: #222; display: block; }
+  .strip button.on img { border-color: var(--lime); }
+  .strip button:disabled { opacity: .45; }
+  .strip span { display: block; font-size: 10px; font-weight: 700; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .hidden { display: none !important; }
   @keyframes rot { to { transform: rotate(360deg); } }
   @keyframes blink { 50% { opacity: .2; } }
@@ -51,6 +58,7 @@
 <div class="badge" id="badge"><i></i><span id="left">LIVE</span></div>
 
 <div class="panel">
+  <div class="strip hidden" id="strip" aria-label="Change garment"></div>
   <div class="card" id="card">
     <div class="spin" id="icon"></div>
     <div style="flex:1;min-width:0"><b id="title">Getting ready…</b><small id="sub">Checking the live server</small>
@@ -73,10 +81,13 @@
   const octx = out.getContext('2d'), ectx = enc.getContext('2d')
   const post = m => { try { window.ReactNativeWebView?.postMessage(JSON.stringify(m)) } catch (_) {} }
 
-  let facing = 'user', stream = null, ws = null, sending = false, inflight = 0, pendingOut = false
+  let facing = 'user', stream = null, ws = null, sending = false, inflight = 0
+  let cardTimer = 0, changing = null, current = '', garmentsLoaded = false
   let prompt = '', refImage = '', endsAt = 0, phase = 'wait', closed = false, retries = 0, minutes = 5
 
   function show(title, sub = '', { spin = true, actions = false, bar = null } = {}) {
+    $('card').classList.remove('hidden')
+    clearTimeout(cardTimer)
     $('title').textContent = title
     $('sub').textContent = sub
     $('icon').className = spin ? 'spin' : 'dot'
@@ -109,12 +120,14 @@
     setTimeout(sendLoop, 1000 / FPS)
     if (!ws || ws.readyState !== 1 || inflight > 1 || ws.bufferedAmount > 400000 || !drawFrame()) return
     inflight++
-    enc.toBlob(b => { inflight--; if (b && sending && ws && ws.readyState === 1) ws.send(b) }, 'image/jpeg', 0.85)
+    enc.toBlob(b => { inflight--; if (b && sending && ws && ws.readyState === 1) ws.send(b) }, 'image/jpeg', 0.72) // ~40 KB a frame: fits slower mobile uploads
   }
 
   /* ---------- GPU stream ---------- */
   function stopStream() {
     sending = false
+    while (queue.length) queue.shift().close?.()
+    playing = false
     if (ws) { try { ws.close() } catch (_) {} ws = null }
   }
   async function connect() {
@@ -154,10 +167,21 @@
       case 'started':
         phase = 'live'
         retries = 0
-        sending = true
-        sendLoop()
+        if (!sending) { sending = true; sendLoop() }
+        if (changing) { // a garment switch went through
+          changing = null
+          flash('Garment changed', 'Give it a second to appear')
+          renderStrip()
+          break
+        }
         show('Stand back so your upper body is in view', 'Your try-on appears in a moment', { spin: true })
         post({ type: 'started' })
+        loadGarments()
+        break
+      case 'garment_change_rejected':
+        changing = null
+        renderStrip()
+        flash('Could not change the garment', m.message || 'Try again in a moment.')
         break
       case 'waiting_face': case 'no_person':
         show('Step into view', 'Face the camera with your upper body visible')
@@ -170,22 +194,112 @@
         break
     }
   }
+  /* ---------- smooth playback ----------
+   * The GPU makes video in chunks: a burst of frames about every 0.4 s. Drawing each frame the moment it
+   * arrives looks like jump-pause-jump. Instead frames go into a short queue and are shown at the rate
+   * they arrive on average, so the motion is steady (adds about one chunk of delay). */
+  const queue = []
+  let rate = 20, lastArrival = 0, nextAt = 0, playing = false
+  const PREBUFFER = 6, MAX_QUEUE = 48
   function onFrame(blob) {
-    if (pendingOut) return // drop a frame rather than fall behind
-    pendingOut = true
+    const now = performance.now()
+    if (lastArrival) {
+      const gap = Math.min(1000, now - lastArrival)
+      rate = rate * 0.97 + (1000 / Math.max(gap, 5)) * 0.03 // smoothed frames per second the GPU delivers
+    }
+    lastArrival = now
     createImageBitmap(blob).then(bmp => {
-      octx.drawImage(bmp, 0, 0, W, H)
-      bmp.close?.()
-      if (!out.classList.contains('on')) {
-        out.classList.add('on')
-        pip.style.display = 'block'
-        $('badge').style.display = 'flex'
-      }
-      pendingOut = false
-    }, () => { pendingOut = false })
+      queue.push(bmp)
+      while (queue.length > MAX_QUEUE) queue.shift().close?.() // far behind: drop the oldest
+    }, () => {})
   }
+  function render(now) {
+    requestAnimationFrame(render)
+    if (!playing) {
+      if (queue.length < PREBUFFER) return
+      playing = true
+      nextAt = now
+    }
+    if (!queue.length) { playing = false; return } // ran dry: wait for the next chunk to rebuild the buffer
+    if (now < nextAt) return
+    const fps = Math.max(8, Math.min(30, rate))
+    // keep about two chunks buffered: play a little faster when the queue grows, slower when it runs low
+    const adjust = queue.length > 16 ? 1.15 : queue.length < 4 ? 0.85 : 1
+    nextAt = Math.max(nextAt + 1000 / (fps * adjust), now - 50)
+    const bmp = queue.shift()
+    octx.drawImage(bmp, 0, 0, W, H)
+    bmp.close?.()
+    if (!out.classList.contains('on')) {
+      out.classList.add('on')
+      if (!changing) $('card').classList.add('hidden')
+      pip.style.display = 'block'
+      $('badge').style.display = 'flex'
+    }
+  }
+  requestAnimationFrame(render)
+  /* ---------- change garment while live ---------- */
+  let garments = []
+  function flash(title, sub) {
+    show(title, sub, { spin: false })
+    cardTimer = setTimeout(() => { if (phase === 'live') $('card').classList.add('hidden') }, 2500)
+  }
+  async function loadGarments() {
+    if (garmentsLoaded) return
+    garmentsLoaded = true
+    try {
+      const j = await api('/garments')
+      garments = j.garments || []
+      current = String(j.current || '')
+      renderStrip()
+    } catch (_) { garmentsLoaded = false }
+  }
+  function renderStrip() {
+    const el = $('strip')
+    el.classList.toggle('hidden', garments.length < 2 || phase !== 'live')
+    el.replaceChildren(...garments.map(g => {
+      const b = document.createElement('button')
+      b.className = String(g._id) === current ? 'on' : ''
+      b.disabled = !!changing
+      b.setAttribute('aria-label', g.name)
+      const img = document.createElement('img')
+      img.loading = 'lazy'
+      img.alt = ''
+      img.src = `/api/live/${SID}/garments/${g._id}/image?k=${encodeURIComponent(KEY)}`
+      const t = document.createElement('span')
+      t.textContent = g.name
+      b.append(img, t)
+      b.onclick = () => changeGarment(g)
+      return b
+    }))
+  }
+  async function changeGarment(g) {
+    if (changing || String(g._id) === current || phase !== 'live' || !ws || ws.readyState !== 1) return
+    changing = String(g._id)
+    renderStrip()
+    show(`Changing to ${g.name}…`, 'Keep standing in view', { spin: true })
+    try {
+      const j = await api('/garment', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ productId: g._id }) })
+      const img = await fetch(`/api/live/${SID}/garments/${g._id}/image?k=${encodeURIComponent(KEY)}`)
+      if (!img.ok) throw new Error('This garment is not available')
+      const blob = await img.blob()
+      const data = await new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(blob) })
+      prompt = j.prompt
+      refImage = data
+      current = String(g._id)
+      $('gname').textContent = j.name
+      $('gimg').src = URL.createObjectURL(blob)
+      ws.send(JSON.stringify({ type: 'change_garment', source: 'camera', prompt, ref_image: refImage, fps: FPS, width: W, height: H, input_codec: 'mjpeg', output_codec: 'mjpeg', output_quality: 80 }))
+      setTimeout(() => { if (changing === String(g._id)) { changing = null; renderStrip() } }, 30000) // no answer: unlock
+    } catch (e) {
+      changing = null
+      renderStrip()
+      flash('Could not change the garment', e.message || 'Try again in a moment.')
+    }
+  }
+
   function finish() {
     phase = 'ended'
+    $('strip').classList.add('hidden')
     stopStream()
     api('/end', { method: 'POST' }).catch(() => {})
     out.classList.remove('on')

@@ -717,6 +717,30 @@ describe('Live try-on with auto-rented GPUs', () => {
     assert.equal(ov.data.servers.every(s => s.auto), true)
   })
 
+  test('the customer can switch garments during a live session without a new charge', async () => {
+    const second = (await api('POST', '/api/products', { token: org.token, form: productForm({ name: 'Silk Saree', category: 'Ethnic', type: 'saree' }) })).data.product
+    const other = await register('other-shop@shop.dev')
+    const foreign = (await api('POST', '/api/products', { token: other.token, form: productForm({ name: 'Not Yours', category: 'Ethnic', type: 'kurta' }) })).data.product
+    const s = (await api('POST', '/api/live', { token: org.token, body: { productId: product._id } })).data.session
+    const list = await live(`/${s.id}/garments`, s.key)
+    assert.equal(list.status, 200)
+    const ids = list.data.garments.map(g => String(g._id))
+    assert.ok(ids.includes(String(second._id)) && ids.includes(String(product._id)))
+    assert.ok(!ids.includes(String(foreign._id))) // only this shop's garments
+    assert.equal((await fetch(`${base}/api/live/${s.id}/garments/${second._id}/image?k=${encodeURIComponent(s.key)}`)).status, 200)
+    assert.equal((await fetch(`${base}/api/live/${s.id}/garments/${foreign._id}/image?k=${encodeURIComponent(s.key)}`)).status, 404)
+    assert.equal((await live(`/${s.id}/garment`, s.key, { method: 'POST', body: { productId: foreign._id } })).status, 404)
+    assert.equal((await live(`/${s.id}/garments`, 'wrong-key-wrong-key-wrong')).status, 404)
+    const credits = (await User.findById(org.user._id)).credits
+    const sw = await live(`/${s.id}/garment`, s.key, { method: 'POST', body: { productId: second._id } })
+    assert.equal(sw.status, 200, JSON.stringify(sw.data))
+    assert.equal(sw.data.name, 'Silk Saree')
+    assert.ok(sw.data.prompt.length > 10)
+    assert.equal(String((await Job.findById(s.id)).product), String(second._id))
+    assert.equal((await User.findById(org.user._id)).credits, credits) // switching is free
+    await live(`/${s.id}/end`, s.key, { method: 'POST' })
+  })
+
   test('a GPU rented in the Vast console works after import + setup command, without an open port', async () => {
     fake.instances.set(9001, { id: 9001, actual_status: 'running', intended_status: 'running', gpu_name: 'RTX 5090', num_gpus: 1, gpu_ram: 32607, dph_total: 0.5, ports: {}, public_ipaddr: '1.2.3.4' })
     const imp = await api('POST', '/api/admin/gpu/import', { token: adminToken, body: { vastId: 9001 } })

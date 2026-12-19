@@ -11,7 +11,7 @@
 import { Router } from 'express'
 import crypto from 'node:crypto'
 import { config } from '../config.js'
-import { Job } from '../models.js'
+import { Job, Product } from '../models.js'
 import { guestId, optionalUser } from '../auth.js'
 import { debitCredits, getSettings, guestUsage, useGuestQuota } from '../services.js'
 import { liveServer, publicStatus, touch, wake, workerKey, workerPush } from '../gpu.js'
@@ -107,6 +107,35 @@ r.get('/live/:id/garment', async (req, res) => {
   const img = await loadGarmentImage(job.product)
   res.set({ 'Content-Type': img.mime, 'Cache-Control': 'private, max-age=600' })
   res.end(img.buffer)
+})
+
+// Garments the customer can switch to during the live view: the same shop's active garments (or the guest catalogue).
+const garmentOf = (job, productId) => Product.findOne({ _id: assertId(productId, 'garment'), org: job.org || null, status: 'active' })
+
+r.get('/live/:id/garments', async (req, res) => {
+  const job = await session(req)
+  const items = await Product.find({ org: job.org || null, status: 'active' }).sort({ createdAt: -1 }).limit(60).select('name').lean()
+  res.json({ current: job.product, garments: items.map(p => ({ _id: p._id, name: p.name })) })
+})
+
+r.get('/live/:id/garments/:pid/image', async (req, res) => {
+  const job = await session(req)
+  const p = await garmentOf(job, req.params.pid).lean()
+  if (!p) throw httpError(404, 'This garment is not available')
+  const img = await loadGarmentImage(p)
+  res.set({ 'Content-Type': img.mime, 'Cache-Control': 'private, max-age=600' })
+  res.end(img.buffer)
+})
+
+// Switch the garment of a running session (no extra charge): the page then sends change_garment to the GPU.
+r.post('/live/:id/garment', rateLimit({ windowMs: 60_000, max: 20, key: req => `lg:${req.params.id}` }), async (req, res) => {
+  const job = await session(req)
+  if (!['queued', 'processing'].includes(job.status)) throw httpError(410, 'This live try-on has ended. Start a new one from the app.', 'LIVE_ENDED')
+  const p = await garmentOf(job, req.body?.productId).lean()
+  if (!p) throw httpError(404, 'This garment is not available')
+  await Job.updateOne({ _id: job._id }, { product: p._id, productName: p.name })
+  touch()
+  res.json({ name: p.name, prompt: buildVideoPrompt(p) })
 })
 
 r.post('/live/:id/start', rateLimit({ windowMs: 60_000, max: 10, key: req => `ls:${req.params.id}` }), async (req, res) => {
