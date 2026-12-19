@@ -19,12 +19,19 @@ export function clearSettingsCache() { cached = null }
 // 2-minute auto-stop). Reads the raw document: Mongoose would fill in the new default and hide the gap.
 export async function migrateSettings() {
   const raw = await Settings.collection.findOne({ _id: 'global' })
-  if (!raw || (raw.gpu?.profileVersion || 0) >= 2) return false
+  const v = raw?.gpu?.profileVersion || 0
+  if (!raw || v >= 3) return false
+  if (v === 2) { // v3: the cached CUDA 13 image instead of :latest (new GPUs booted slowly)
+    if (!raw.gpu?.image || raw.gpu.image === 'vastai/pytorch:latest') await Settings.updateOne({ _id: 'global' }, { $set: { 'gpu.image': 'vastai/pytorch:cuda-13.0.3-auto' } })
+    await Settings.updateOne({ _id: 'global' }, { $set: { 'gpu.profileVersion': 3 } })
+    clearSettingsCache()
+    return true
+  }
   await Settings.updateOne({ _id: 'global' }, {
     $set: {
       'gpu.autoRent': true, 'gpu.gpuNames': ['RTX 5090'], 'gpu.minPricePerHour': 0.2, 'gpu.maxPricePerHour': 0.5,
       'gpu.minGpuRamGb': 30, 'gpu.minCpuRamGb': 30, 'gpu.minReliability': 0.98, 'gpu.idleMinutes': 2,
-      'gpu.profileVersion': 2, liveMinutes: raw.liveMinutes || 5,
+      'gpu.profileVersion': 3, 'gpu.image': 'vastai/pytorch:cuda-13.0.3-auto', liveMinutes: raw.liveMinutes || 5,
     },
   })
   clearSettingsCache()
