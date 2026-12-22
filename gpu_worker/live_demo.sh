@@ -100,13 +100,26 @@ if [ "${DRAPE_TINY_VAE:-1}" = "1" ]; then
   TINY_ENV=(WAN_TINY_DECODER="$TAE_DIR/taew2_2_super.pth" WAN_TINY_ENCODER="$TAE_DIR/taew2_2_super.pth")
 fi
 
-say "Starting the live web studio (single GPU, 480p) on 127.0.0.1:7997"
+# Generation steps per chunk: 2 = WearAct default (best quality), 1 = fastest (~1.6x, softer).
+# The Admin Panel setting reaches the GPU through the worker, which writes /root/drape/steps.
+STEPS="${DRAPE_STEPS:-$(cat /root/drape/steps 2>/dev/null || echo 2)}"
+CFG_SRC="$REPO/demo/src/streamedit/configs/causal_cd_tokencat_infer.yaml"
+STEP_ENV=()
+if [ "$STEPS" = "1" ] && [ -f "$CFG_SRC" ]; then
+  sed -E 's/^denoising_step_list:.*/denoising_step_list: [1000]/' "$CFG_SRC" > "$ROOT/wearact_1step.yaml"
+  grep -q '^denoising_step_list: \[1000\]$' "$ROOT/wearact_1step.yaml" && STEP_ENV=(WAN_CONFIG="$ROOT/wearact_1step.yaml") || STEPS=2
+else
+  STEPS=2
+fi
+
+say "Starting the live web studio (single GPU, 480p, $STEPS step(s)) on 127.0.0.1:7997"
 pkill -f "$PROC" 2>/dev/null || true
 sleep 2
 cd "$REPO"
-env "${TINY_ENV[@]}" WAN_PYTHON="$PY" WAN_REPORT_TIMING=1 \
+env "${TINY_ENV[@]}" "${STEP_ENV[@]}" WAN_PYTHON="$PY" WAN_REPORT_TIMING=1 \
   nohup bash demo/run.sh --single-gpu --gpus 0 --weights-dir ./weights >"$LOG" 2>&1 < /dev/null &
-echo "pid $!  ·  log: $LOG  ·  tiny VAE: ${DRAPE_TINY_VAE:-1}"
+echo "$STEPS" > /root/drape/steps_running 2>/dev/null || true
+echo "pid $!  ·  log: $LOG  ·  tiny VAE: ${DRAPE_TINY_VAE:-1}  ·  steps: $STEPS"
 
 say "Waiting for the server (the first start compiles kernels and can take several minutes)"
 for i in $(seq 1 180); do

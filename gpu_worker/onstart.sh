@@ -37,6 +37,13 @@ if [ "${DRAPE_INSTALL_BOOT:-0}" = 1 ]; then
 fi
 SRC="${DRAPE_SRC_URL:-https://raw.githubusercontent.com/SkillinnoveXLaboratory/Trial_on/main/gpu_worker}"
 
+# CUDA 13 images register NVIDIA's forward-compat libcuda ahead of the host driver. GeForce cards refuse it
+# (PyTorch: "Error 804: forward compatibility was attempted on non supported HW"), so use the host driver.
+if [ -e /lib/x86_64-linux-gnu/libcuda.so.1 ] && grep -qs "cuda[^ ]*/compat" /etc/ld.so.conf.d/*; then
+  for f in $(grep -ls "cuda[^ ]*/compat" /etc/ld.so.conf.d/*); do sed -i 's#^\(/usr/local/cuda[^ ]*/compat\)#\# drape: \1#' "$f"; done
+  ldconfig && echo "cuda compat libs disabled (host driver used)"
+fi
+
 command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl; }
 if ! command -v uv >/dev/null; then curl -LsSf https://astral.sh/uv/install.sh | sh; fi
 export PATH="$HOME/.local/bin:$PATH"
@@ -60,4 +67,9 @@ echo "worker started (pid $!) on port ${WORKER_PORT:-8000}"
 
 # WearAct live studio (installs on the first boot, then starts; waits until it answers).
 bash "$D/live_demo.sh"
-echo "studio script finished with $? at $(date)"
+rc=$?
+echo "studio script finished with $rc at $(date)"
+# Show the failure in the Admin Panel instead of a progress bar that never moves.
+if [ "$rc" -ne 0 ]; then
+  printf "Setup failed: %s" "$(grep -E 'Error|error:|failed|missing' "$D/onstart.log" | tail -n 1 | cut -c1-90)" > "$D/stage"
+fi

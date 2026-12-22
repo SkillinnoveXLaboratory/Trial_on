@@ -159,6 +159,45 @@ def watchdog():
         state["deadline"] = now + (600 if stop_self("no heartbeat from the Drape server and nobody streaming") else 300)
 
 
+DRAPE_DIR = "/root/drape"
+_restart = {"at": 0.0}
+
+
+def apply_steps(steps) -> None:
+    """Generation steps chosen in the Admin Panel (1 = fastest, 2 = best quality). Saved for the next start;
+    a running studio with a different setting is restarted (model reload ~2-3 min) when nobody is streaming."""
+    try:
+        want = int(steps)
+    except (TypeError, ValueError):
+        return
+    if want not in (1, 2):
+        return
+    path = os.path.join(DRAPE_DIR, "steps")
+    try:
+        with open(path, encoding="utf-8") as f:
+            saved = f.read().strip()
+    except OSError:
+        saved = ""
+    if saved != str(want):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(str(want))
+    try:
+        with open(os.path.join(DRAPE_DIR, "steps_running"), encoding="utf-8") as f:
+            running = f.read().strip()
+    except OSError:
+        return  # the studio has not been started yet: it reads the saved value when it starts
+    script = os.path.join(DRAPE_DIR, "live_demo.sh")
+    if running == str(want) or not state["studio_loaded"] or state["active"] or not os.path.exists(script):
+        return
+    if time.time() - _restart["at"] < 600:  # at most one restart per 10 min
+        return
+    _restart["at"] = time.time()
+    log(f"restarting the studio with {want} generation step(s)")
+    state["studio_loaded"] = False
+    subprocess.Popen(["bash", script], stdout=open(os.path.join(DRAPE_DIR, "onstart.log"), "a"), stderr=subprocess.STDOUT,
+                     stdin=subprocess.DEVNULL, start_new_session=True)
+
+
 def push_loop():
     """Reports our status to the Drape server every 15 s; its answer sets the self-stop deadline."""
     while True:
@@ -170,7 +209,9 @@ def push_loop():
                     headers={"Content-Type": "application/json", "X-Worker-Token": TOKEN, "User-Agent": "drape-worker"},
                 )
                 with urllib.request.urlopen(req, timeout=20) as r:
-                    secs = float(json.loads(r.read().decode() or "{}").get("stop_after_seconds", 0))
+                    answer = json.loads(r.read().decode() or "{}")
+                secs = float(answer.get("stop_after_seconds", 0))
+                apply_steps(answer.get("steps"))
                 if secs > 0:
                     state["deadline"] = time.time() + max(60.0, min(secs, 24 * 3600.0))
             except Exception as e:  # server asleep or unreachable: the watchdog deadline still applies
@@ -208,6 +249,9 @@ def setup_info() -> dict:
             stage = f.read().strip()
     except OSError:
         stage = "Installing"
+    if stage.startswith("Setup failed"):
+        _progress["at"], _progress["value"] = time.time(), {"stage": stage[:100], "percent": 0}
+        return _progress["value"]
     percent = 1
     for prefix, pct in STAGES:
         if stage.startswith(prefix):
@@ -250,6 +294,7 @@ def heartbeat(body: dict, x_worker_token: str | None = Header(default=None)):
     except (TypeError, ValueError):
         seconds = IDLE_STOP_MINUTES * 60
     state["deadline"] = time.time() + seconds
+    apply_steps(body.get("steps"))
     return status()
 
 

@@ -139,6 +139,35 @@ function AutoCard({ gpu }) {
   );
 }
 
+const STEPS = [
+  [2, "Best quality", "2 steps · about 22–28 FPS · WearAct default"],
+  [1, "Fastest", "1 step · about 35 FPS · softer detail, may flicker"],
+];
+
+function SpeedCard({ gpu }) {
+  const toast = useToast();
+  const save = useAction((n) => api("/admin/settings", { method: "PUT", body: { gpu: { denoiseSteps: n } } }), {
+    invalidate: ["/admin/gpu/overview", "/admin/settings"],
+    onSuccess: () => toast("Saved. Running GPUs switch by themselves when nobody is streaming (model reload about 2–3 min)."),
+    onError: (err) => toast(err.message, "error"),
+  });
+  const current = save.isPending ? save.variables : (gpu.denoiseSteps === 1 ? 1 : 2);
+  return (
+    <Card title="Live speed vs quality" className="col-span-12 lg:col-span-6">
+      <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Generation steps">
+        {STEPS.map(([n, label, hint]) => (
+          <button key={n} type="button" role="radio" aria-checked={current === n} disabled={save.isPending} onClick={() => current !== n && save.mutate(n)}
+            className={`rounded-xl border px-3 py-3 text-left ${current === n ? "border-blue-300 bg-blue-50" : "border-gray-200 hover:bg-slate-50"}`}>
+            <p className="text-xs font-bold text-gray-800">{label}</p>
+            <p className="text-[11px] text-gray-500 mt-0.5">{hint}</p>
+          </button>
+        ))}
+      </div>
+      <p className="text-[11px] text-gray-400 mt-3">FPS figures are estimates for an RTX 5090. Try “Fastest” on a test session and compare before using it with customers.</p>
+    </Card>
+  );
+}
+
 function AutoRentCard({ gpu, renting }) {
   const toast = useToast();
   const [f, setF] = useState(null);
@@ -417,7 +446,7 @@ export default function Gpu() {
                     {s.state !== "ready" && s.state !== "off" && s.setupStage && (
                       <div className="mt-1.5 w-44" title={s.setupStage}>
                         <div className="h-1.5 rounded-full bg-gray-100 overflow-hidden"><div className="h-full bg-blue-500 transition-all" style={{ width: `${Math.max(3, s.setupPercent)}%` }} /></div>
-                        <p className="text-[10px] text-blue-600 mt-0.5 truncate">{s.setupPercent}% · {s.setupStage}</p>
+                        <p className={`text-[10px] mt-0.5 truncate ${s.setupStage.startsWith("Setup failed") ? "text-rose-500" : "text-blue-600"}`}>{s.setupStage.startsWith("Setup failed") ? s.setupStage : `${s.setupPercent}% · ${s.setupStage}`}</p>
                       </div>
                     )}
                     {s.instanceKey && s.state !== "ready" && !s.setupStage && s.setupState && (
@@ -464,6 +493,7 @@ export default function Gpu() {
 
         <AutoCard gpu={d.gpu} />
         <AutoRentCard gpu={d.gpu} renting={d.manager.renting} />
+        <SpeedCard gpu={d.gpu} />
         <RulesCard gpu={d.gpu} />
         <OffersCard canRent={canRent} />
       </div>

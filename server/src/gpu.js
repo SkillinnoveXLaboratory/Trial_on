@@ -162,7 +162,7 @@ async function heartbeat(srv, stopAfterSeconds) {
     const r = await workerFetch(srv, '/heartbeat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ stop_after_seconds: stopAfterSeconds }),
+      body: JSON.stringify({ stop_after_seconds: stopAfterSeconds, steps: state.steps === 1 ? 1 : 2 }),
     })
     const j = await r.json().catch(() => ({}))
     srv.healthy = r.ok && j.ready === true
@@ -291,7 +291,8 @@ export async function workerPush(vastId, token, body = {}) {
   const upd = { healthy: ready, liveUrl, lastPushAt: new Date(), ...progressOf(body, ready), ...(ready ? { lastHealthyAt: new Date(), failures: 0 } : {}) }
   await GpuServer.updateOne({ _id: srv._id }, upd)
   if (Number(body.active) > 0) touch()
-  return { stop_after_seconds: srv.intendedStatus === 'stopped' ? 60 : (state.stopAfter || 900) }
+  const steps = (await getSettings()).gpu.denoiseSteps === 1 ? 1 : 2 // from the settings, so a server restart cannot flip it
+  return { stop_after_seconds: srv.intendedStatus === 'stopped' ? 60 : (state.stopAfter || 900), steps }
 }
 
 // A ready server for a live session (healthy worker with a public tunnel).
@@ -406,6 +407,7 @@ export async function tick() {
     // heartbeat: tell each running worker when to stop itself if it hears nothing more from us
     const stopAfter = forcedOn ? 3600 : Math.max(120, Math.round((idleLimit - idleFor) / 1000) + 300)
     state.stopAfter = stopAfter
+    state.steps = g.denoiseSteps === 1 ? 1 : 2
     autoSetup(servers, pushRecent)
     for (const s of servers.filter(x => x.lastStatus === 'running')) await heartbeat(s, stopAfter)
 
