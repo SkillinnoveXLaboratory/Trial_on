@@ -85,27 +85,39 @@ def ready() -> bool:
 
 # ---------------------------------------------------------------- tunnel + probes
 def tunnel_loop():
-    """Keeps a Cloudflare quick tunnel to this worker open; restarts it if it dies."""
+    """Keeps a Cloudflare quick tunnel to this worker open; restarts it if it dies.
+    Waits longer after each failure (30 s up to 10 min): quick tunnels are rate limited per IP, and many Vast
+    containers share one IP, so fast retries keep the limit (HTTP 429) from ever clearing."""
+    wait = 30
     while True:
         if not os.path.exists(CLOUDFLARED):
             state["error"] = f"cloudflared missing at {CLOUDFLARED}"
             time.sleep(30)
             continue
         log("starting tunnel")
+        started = time.time()
         proc = subprocess.Popen(
             [CLOUDFLARED, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORT}"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
+        last = ""
         for line in proc.stdout:  # cloudflared prints the URL in a banner
+            if " ERR " in line or "failed" in line:
+                last = line.strip()[-160:]
             m = TUNNEL_RE.search(line)
             if m and m.group(0) != state["live_url"]:
                 state["live_url"] = m.group(0)
                 state["tunnel_ok"] = False
+                state["error"] = ""
                 log("tunnel url", state["live_url"])
         proc.wait()
-        log("tunnel exited", proc.returncode)
         state["live_url"], state["tunnel_ok"] = "", False
-        time.sleep(5)
+        if time.time() - started > 600:  # it ran fine for a while: reconnect quickly
+            wait = 30
+        state["error"] = f"secure link failed, retrying in {wait}s: {last}"[:200]
+        log("tunnel exited", proc.returncode, last, f"retry in {wait}s")
+        time.sleep(wait)
+        wait = min(600, wait * 2)
 
 
 def get_json(url: str, timeout: float = 8):

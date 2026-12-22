@@ -11,6 +11,7 @@
   html, body { height: 100%; background: #000; color: #fff; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; -webkit-user-select: none; user-select: none; }
   #out, #cam { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
   #out { z-index: 1; opacity: 0; transition: opacity .4s; }
+  #out.sharp { filter: url(#sharpen); } /* light sharpening, switched off on phones too slow for it */
   #out.on { opacity: 1; }
   #cam { z-index: 0; }
   .mirror { transform: scaleX(-1); }
@@ -47,7 +48,8 @@
 </head>
 <body>
 <video id="cam" class="mirror" playsinline muted autoplay></video>
-<canvas id="out" class="mirror" width="480" height="832"></canvas>
+<canvas id="out" class="mirror sharp" width="960" height="1664"></canvas>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><filter id="sharpen"><feConvolveMatrix order="3" preserveAlpha="true" kernelMatrix="0 -0.3 0 -0.3 2.2 -0.3 0 -0.3 0"/></filter></svg>
 <video id="pip" class="mirror" playsinline muted autoplay></video>
 
 <div class="top">
@@ -79,6 +81,9 @@
   const $ = id => document.getElementById(id)
   const cam = $('cam'), pip = $('pip'), out = $('out'), enc = $('enc')
   const octx = out.getContext('2d'), ectx = enc.getContext('2d')
+  // The GPU sends 480x832; draw it at 2x with high-quality smoothing so the phone's own upscale stays clean.
+  octx.imageSmoothingEnabled = true
+  octx.imageSmoothingQuality = 'high'
   const post = m => { try { window.ReactNativeWebView?.postMessage(JSON.stringify(m)) } catch (_) {} }
 
   let facing = 'user', stream = null, ws = null, sending = false, inflight = 0
@@ -162,7 +167,7 @@
         show('Someone else is trying on', `You are next in line${m.position > 1 ? ` (${m.position} ahead)` : ''}`)
         break
       case 'session_granted':
-        ws.send(JSON.stringify({ type: 'start', source: 'camera', prompt, ref_image: refImage, fps: FPS, width: W, height: H, input_codec: 'mjpeg', output_codec: 'mjpeg', output_quality: 80 }))
+        ws.send(JSON.stringify({ type: 'start', source: 'camera', prompt, ref_image: refImage, fps: FPS, width: W, height: H, input_codec: 'mjpeg', output_codec: 'mjpeg', output_quality: 92 }))
         break
       case 'started':
         phase = 'live'
@@ -227,7 +232,8 @@
     const adjust = queue.length > 16 ? 1.15 : queue.length < 4 ? 0.85 : 1
     nextAt = Math.max(nextAt + 1000 / (fps * adjust), now - 50)
     const bmp = queue.shift()
-    octx.drawImage(bmp, 0, 0, W, H)
+    octx.drawImage(bmp, 0, 0, out.width, out.height)
+    watchSpeed(now)
     bmp.close?.()
     if (!out.classList.contains('on')) {
       out.classList.add('on')
@@ -237,6 +243,17 @@
     }
   }
   requestAnimationFrame(render)
+  // If the phone cannot keep up with the sharpening filter, turn the filter off.
+  let fpsStart = 0, fpsFrames = 0, sharpChecked = false
+  function watchSpeed(now) {
+    if (sharpChecked) return
+    if (!fpsStart) fpsStart = now
+    fpsFrames++
+    if (now - fpsStart < 3000) return
+    const shown = fpsFrames * 1000 / (now - fpsStart)
+    if (shown < 0.8 * Math.max(8, Math.min(30, rate))) out.classList.remove('sharp')
+    sharpChecked = true
+  }
   /* ---------- change garment while live ---------- */
   let garments = []
   function flash(title, sub) {
@@ -288,7 +305,7 @@
       current = String(g._id)
       $('gname').textContent = j.name
       $('gimg').src = URL.createObjectURL(blob)
-      ws.send(JSON.stringify({ type: 'change_garment', source: 'camera', prompt, ref_image: refImage, fps: FPS, width: W, height: H, input_codec: 'mjpeg', output_codec: 'mjpeg', output_quality: 80 }))
+      ws.send(JSON.stringify({ type: 'change_garment', source: 'camera', prompt, ref_image: refImage, fps: FPS, width: W, height: H, input_codec: 'mjpeg', output_codec: 'mjpeg', output_quality: 92 }))
       setTimeout(() => { if (changing === String(g._id)) { changing = null; renderStrip() } }, 30000) // no answer: unlock
     } catch (e) {
       changing = null
