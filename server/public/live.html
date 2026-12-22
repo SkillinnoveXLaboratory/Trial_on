@@ -125,7 +125,7 @@
   try {
     if (typeof OffscreenCanvas === 'function' && typeof createImageBitmap === 'function') {
       const src = `const c = new OffscreenCanvas(${W}, ${H}), x = c.getContext('2d');
-        onmessage = async e => { x.drawImage(e.data, 0, 0, ${W}, ${H}); e.data.close(); postMessage(await c.convertToBlob({ type: 'image/jpeg', quality: 0.6 })) }`
+        onmessage = async e => { x.drawImage(e.data, 0, 0, ${W}, ${H}); e.data.close(); postMessage(await c.convertToBlob({ type: 'image/jpeg', quality: 0.5 })) }`
       encoder = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })))
       encoder.onmessage = e => { inflight--; if (sending && ws && ws.readyState === 1) { ws.send(e.data); stats.up++ } }
       encoder.onerror = () => { encoder = null; inflight = 0 }
@@ -150,7 +150,7 @@
     }
     if (inflight > 1 || !drawFrame()) return
     inflight++
-    enc.toBlob(b => { inflight--; if (b && sending && ws && ws.readyState === 1) { ws.send(b); stats.up++ } }, 'image/jpeg', 0.6) // ~25 KB a frame
+    enc.toBlob(b => { inflight--; if (b && sending && ws && ws.readyState === 1) { ws.send(b); stats.up++ } }, 'image/jpeg', 0.5) // ~20 KB a frame
   }
   setInterval(() => { if (phase === 'live') $('rate').textContent = ` · ↑${stats.up} ↓${stats.down} fps`; stats.up = 0; stats.down = 0 }, 1000)
 
@@ -193,7 +193,7 @@
         show('Someone else is trying on', `You are next in line${m.position > 1 ? ` (${m.position} ahead)` : ''}`)
         break
       case 'session_granted':
-        ws.send(JSON.stringify({ type: 'start', source: 'camera', prompt, ref_image: refImage, fps: FPS, width: W, height: H, input_codec: 'mjpeg', output_codec: 'mjpeg', output_quality: 92 }))
+        ws.send(JSON.stringify({ type: 'start', source: 'camera', prompt, ref_image: refImage, fps: FPS, width: W, height: H, input_codec: 'mjpeg', output_codec: 'mjpeg', output_quality: 82 }))
         break
       case 'started':
         phase = 'live'
@@ -320,7 +320,7 @@
       current = String(g._id)
       $('gname').textContent = j.name
       $('gimg').src = URL.createObjectURL(blob)
-      ws.send(JSON.stringify({ type: 'change_garment', source: 'camera', prompt, ref_image: refImage, fps: FPS, width: W, height: H, input_codec: 'mjpeg', output_codec: 'mjpeg', output_quality: 92 }))
+      ws.send(JSON.stringify({ type: 'change_garment', source: 'camera', prompt, ref_image: refImage, fps: FPS, width: W, height: H, input_codec: 'mjpeg', output_codec: 'mjpeg', output_quality: 82 }))
       setTimeout(() => { if (changing === String(g._id)) { changing = null; renderStrip() } }, 30000) // no answer: unlock
     } catch (e) {
       changing = null
