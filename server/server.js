@@ -6,6 +6,7 @@ import { createApp, seedDemoCatalogue } from './src/app.js'
 import { getSettings, migrateSettings } from './src/services.js'
 import { startGpuLoop, stopGpuLoop } from './src/gpu.js'
 import { vastConfigured } from './src/vast.js'
+import { attachRelay } from './src/relay.js'
 
 assertConfig()
 mongoose.set('strictQuery', true)
@@ -18,6 +19,7 @@ if (seeded) console.log(`Seeded ${seeded} demo garments for guest mode`)
 const server = createApp().listen(config.port, () => {
   console.log(`Drape server on :${config.port} · live video try-on · GPU: ${vastConfigured() ? 'Vast.ai' : 'not configured'}`)
 })
+attachRelay(server) // phone <-> server <-> GPU video relay (no Cloudflare needed)
 server.requestTimeout = 16 * 60_000 // a live try-on upload can be slow on mobile data
 startGpuLoop()
 

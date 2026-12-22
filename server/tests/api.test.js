@@ -23,6 +23,8 @@ const { clearSettingsCache } = await import('../src/services.js')
 const { setVastClient, normaliseOffers } = await import('../src/vast.js')
 const gpu = await import('../src/gpu.js')
 const gpuSetup = await import('../src/gpu-setup.js')
+const { attachRelay } = await import('../src/relay.js')
+const { WebSocket, WebSocketServer } = await import('ws')
 const sshRuns = [] // the SSH step is faked: [vastId, command]
 gpuSetup.setSshImpl(async (srv, command) => { sshRuns.push([srv.vastId, command]) })
 
@@ -74,6 +76,7 @@ before(async () => {
   await Promise.all(mongoose.modelNames().map(n => mongoose.model(n).init()))
   await seedDemoCatalogue()
   server = createApp().listen(0)
+  attachRelay(server)
   base = `http://127.0.0.1:${server.address().port}`
   admin = await User.create({ name: 'Super Admin', email: 'admin@test.dev', role: 'super_admin', passwordHash: await hashPassword('admin1234') })
   const r = await api('POST', '/api/auth/login', { body: { email: 'admin@test.dev', password: 'admin1234', as: 'admin' } })
@@ -715,6 +718,53 @@ describe('Live try-on with auto-rented GPUs', () => {
     assert.equal((await api('PUT', '/api/admin/settings', { token: adminToken, body: { gpu: { gpuNames: ['RTX;rm -rf'] } } })).status, 400)
     const ov = await api('GET', '/api/admin/gpu/overview', { token: adminToken })
     assert.equal(ov.data.servers.every(s => s.auto), true)
+  })
+
+  test('without a Cloudflare link the phone streams through our relay to the GPU', async () => {
+    const gpuWs = new WebSocketServer({ port: 0 })
+    await new Promise(r => gpuWs.on('listening', r))
+    const port = gpuWs.address().port
+    let gotToken = ''
+    gpuWs.on('connection', (ws, req) => {
+      gotToken = new URL(req.url, 'http://x').searchParams.get('t')
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary && JSON.parse(String(data)).type === 'start') { ws.send(JSON.stringify({ type: 'started' })); ws.send(Buffer.from('frame-1')) }
+      })
+    })
+    fake.instances.set(8800, { id: 8800, actual_status: 'running', intended_status: 'running', gpu_name: 'RTX 5090', num_gpus: 1, gpu_ram: 32607, dph_total: 0.45, public_ipaddr: '127.0.0.1', ports: { '8000/tcp': [{ HostIp: '0.0.0.0', HostPort: String(port) }] } })
+    ready.add(`127.0.0.1:${port}`)
+    await GpuServer.create({ vastId: 8800, label: 'relay-test', enabled: true, priority: 0, lastStatus: 'running', intendedStatus: 'running', healthy: true, publicIp: '127.0.0.1', workerPort: port, liveUrl: '' })
+    try {
+      const sess = (await api('POST', '/api/live', { token: org.token, body: { productId: product._id } })).data.session
+      const go = await live(`/${sess.id}/start`, sess.key, { method: 'POST' })
+      assert.equal(go.status, 200, JSON.stringify(go.data))
+      assert.equal(go.data.via, 'relay')
+      const url = new URL(go.data.ws)
+      assert.equal(url.pathname, `/api/live/${sess.id}/ws`) // our server, not the GPU address
+      assert.ok(!go.data.ws.includes(String(port)))
+
+      const phone = new WebSocket(go.data.ws)
+      const got = []
+      await new Promise((resolve, reject) => {
+        phone.on('open', () => phone.send(JSON.stringify({ type: 'start', source: 'camera' })))
+        phone.on('message', (d, bin) => { got.push(bin ? String(d) : JSON.parse(String(d)).type); if (got.length === 2) resolve() })
+        phone.on('error', reject)
+        setTimeout(() => reject(new Error('relay timeout')), 4000)
+      })
+      phone.close()
+      assert.deepEqual(got, ['started', 'frame-1'])
+      const [sid, exp, sig] = gotToken.split('.')
+      assert.equal(sid, String(sess.id))
+      assert.equal(sig, hmacFor('sha256', process.env.WORKER_TOKEN).update(`${sid}.${exp}`).digest('base64url'))
+
+      const bad = new WebSocket(`${base.replace('http', 'ws')}/api/live/${sess.id}/ws?k=wrong-key-wrong-key-wrong-key`)
+      await new Promise(resolve => { bad.on('error', resolve); bad.on('open', () => assert.fail('wrong key was let through')) })
+      await live(`/${sess.id}/end`, sess.key, { method: 'POST' })
+    } finally {
+      await GpuServer.deleteOne({ vastId: 8800 })
+      fake.instances.delete(8800)
+      gpuWs.close()
+    }
   })
 
   test('the customer can switch garments during a live session without a new charge', async () => {

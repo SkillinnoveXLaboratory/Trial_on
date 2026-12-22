@@ -197,6 +197,7 @@ const settingsSchema = new Schema({
     minCuda: { type: Number, default: 12.8 },
     excludeCountries: { type: [String], default: ['CN', 'HK'] },
     diskGb: { type: Number, default: 60 },
+    streamVia: { type: String, enum: ['auto', 'relay', 'tunnel'], default: 'auto' }, // auto: Cloudflare link if up, else our relay
     denoiseSteps: { type: Number, default: 2 }, // WearAct steps per chunk: 2 = best quality, 1 = fastest (~35 FPS, softer)
     templateHash: { type: String, default: '' }, // optional Vast template (its hash id): rents use it, with our env + on-start
     image: { type: String, default: 'vastai/pytorch:cuda-13.0.3-auto' }, // Vast's recommended image: most hosts have it cached

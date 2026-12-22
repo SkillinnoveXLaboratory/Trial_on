@@ -159,8 +159,16 @@ r.post('/live/:id/start', rateLimit({ windowMs: 60_000, max: 10, key: req => `ls
   touch()
   const end = endsAt(job, s.liveMinutes)
   const token = streamToken(String(job._id), Math.floor(end.getTime() / 1000), workerKey(server))
+  const via = s.gpu.streamVia || 'auto'
+  const canRelay = !!(server.publicIp && server.workerPort)
+  const useRelay = canRelay && (via === 'relay' || !server.liveUrl)
+  if (!useRelay && !server.liveUrl) throw httpError(409, 'The GPU is still starting. Please wait a moment.', 'GPU_NOT_READY')
+  const proto = req.secure || req.get('x-forwarded-proto') === 'https' ? 'wss' : 'ws'
   res.json({
-    ws: `${server.liveUrl.replace(/^https:/, 'wss:')}/ws?t=${encodeURIComponent(token)}`,
+    via: useRelay ? 'relay' : 'tunnel',
+    ws: useRelay
+      ? `${proto}://${req.get('host')}/api/live/${job._id}/ws?k=${encodeURIComponent(String(req.query.k || req.get('x-live-key') || ''))}`
+      : `${server.liveUrl.replace(/^https:/, 'wss:')}/ws?t=${encodeURIComponent(token)}`,
     endsAt: end,
     prompt: buildVideoPrompt(job.product),
     ...(balance !== undefined ? { balance } : {}),

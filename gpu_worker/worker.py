@@ -80,7 +80,9 @@ def session_ok(t: str) -> float:
 
 
 def ready() -> bool:
-    return state["studio_loaded"] and state["tunnel_ok"] and bool(state["live_url"])
+    # The model answers. Phones reach us through the Cloudflare link (live_url) when it works, otherwise
+    # through the Drape server's relay on our public port, so the link is not required.
+    return state["studio_loaded"]
 
 
 # ---------------------------------------------------------------- tunnel + probes

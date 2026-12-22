@@ -418,6 +418,10 @@ r.put('/settings', async (req, res) => {
     if (list.some(c => !/^[A-Z]{2}$/.test(c))) throw httpError(400, 'Countries must be 2-letter codes like CN, HK')
     set['gpu.excludeCountries'] = [...new Set(list)]
   }
+  if (g.streamVia !== undefined) {
+    if (!['auto', 'relay', 'tunnel'].includes(g.streamVia)) throw httpError(400, 'Stream route must be auto, relay or tunnel')
+    set['gpu.streamVia'] = g.streamVia
+  }
   if (g.denoiseSteps !== undefined) {
     if (![1, 2].includes(Number(g.denoiseSteps))) throw httpError(400, 'Generation steps must be 1 or 2')
     set['gpu.denoiseSteps'] = Number(g.denoiseSteps)

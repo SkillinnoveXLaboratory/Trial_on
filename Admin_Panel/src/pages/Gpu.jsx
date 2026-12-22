@@ -144,6 +144,12 @@ const STEPS = [
   [1, "Fastest", "1 step · about 35 FPS · softer detail, may flicker"],
 ];
 
+const VIA = [
+  ["auto", "Auto", "Cloudflare link if it works, else our server"],
+  ["relay", "Our server", "Always through Render: reliable, uses Render bandwidth"],
+  ["tunnel", "Cloudflare only", "Direct and fastest, fails when Cloudflare blocks"],
+];
+
 function SpeedCard({ gpu }) {
   const toast = useToast();
   const save = useAction((n) => api("/admin/settings", { method: "PUT", body: { gpu: { denoiseSteps: n } } }), {
@@ -152,6 +158,8 @@ function SpeedCard({ gpu }) {
     onError: (err) => toast(err.message, "error"),
   });
   const current = save.isPending ? save.variables : (gpu.denoiseSteps === 1 ? 1 : 2);
+  const saveVia = useAction((v) => api("/admin/settings", { method: "PUT", body: { gpu: { streamVia: v } } }), { invalidate: ["/admin/gpu/overview", "/admin/settings"], onSuccess: () => toast("Video route saved (applies to new sessions)"), onError: (err) => toast(err.message, "error") });
+  const via = saveVia.isPending ? saveVia.variables : (gpu.streamVia || "auto");
   return (
     <Card title="Live speed vs quality" className="col-span-12 lg:col-span-6">
       <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Generation steps">
@@ -164,6 +172,16 @@ function SpeedCard({ gpu }) {
         ))}
       </div>
       <p className="text-[11px] text-gray-400 mt-3">FPS figures are estimates for an RTX 5090. Try “Fastest” on a test session and compare before using it with customers.</p>
+      <p className="text-xs font-bold text-gray-700 mt-4 mb-2">Video route (phone ↔ GPU)</p>
+      <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="Video route">
+        {VIA.map(([id, label, hint]) => (
+          <button key={id} type="button" role="radio" aria-checked={via === id} disabled={saveVia.isPending} onClick={() => via !== id && saveVia.mutate(id)}
+            className={`rounded-xl border px-3 py-2 text-left ${via === id ? "border-blue-300 bg-blue-50" : "border-gray-200 hover:bg-slate-50"}`}>
+            <p className="text-xs font-bold text-gray-800">{label}</p>
+            <p className="text-[10px] text-gray-500 mt-0.5">{hint}</p>
+          </button>
+        ))}
+      </div>
     </Card>
   );
 }

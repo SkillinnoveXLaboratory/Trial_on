@@ -297,8 +297,9 @@ export async function workerPush(vastId, token, body = {}) {
 
 // A ready server for a live session (healthy worker with a public tunnel).
 export async function liveServer() {
-  const servers = await GpuServer.find({ enabled: true, lastStatus: 'running', healthy: true, liveUrl: { $ne: '' } }).sort({ priority: 1 }).lean()
-  return servers[0] || null
+  // reachable through its Cloudflare link (liveUrl) or through our relay (public IP + port)
+  const servers = await GpuServer.find({ enabled: true, lastStatus: 'running', healthy: true }).sort({ priority: 1 }).lean()
+  return servers.find(s => s.liveUrl || (s.publicIp && s.workerPort)) || null
 }
 
 // Live customers waiting for, or streaming on, a GPU (their page pinged in the last minute).
