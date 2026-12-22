@@ -125,7 +125,7 @@
     setTimeout(sendLoop, 1000 / FPS)
     if (!ws || ws.readyState !== 1 || inflight > 1 || ws.bufferedAmount > 400000 || !drawFrame()) return
     inflight++
-    enc.toBlob(b => { inflight--; if (b && sending && ws && ws.readyState === 1) ws.send(b) }, 'image/jpeg', 0.72) // ~40 KB a frame: fits slower mobile uploads
+    enc.toBlob(b => { inflight--; if (b && sending && ws && ws.readyState === 1) ws.send(b) }, 'image/jpeg', 0.6) // ~25 KB a frame: the GPU works at 480x832, so this costs no visible quality
   }
 
   /* ---------- GPU stream ---------- */
