@@ -11,7 +11,6 @@
   html, body { height: 100%; background: #000; color: #fff; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; -webkit-user-select: none; user-select: none; }
   #out, #cam { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
   #out { z-index: 1; opacity: 0; transition: opacity .4s; }
-  #out.sharp { filter: url(#sharpen); } /* light sharpening, switched off on phones too slow for it */
   #out.on { opacity: 1; }
   #cam { z-index: 0; }
   .mirror { transform: scaleX(-1); }
@@ -48,8 +47,7 @@
 </head>
 <body>
 <video id="cam" class="mirror" playsinline muted autoplay></video>
-<canvas id="out" class="mirror sharp" width="960" height="1664"></canvas>
-<svg width="0" height="0" style="position:absolute" aria-hidden="true"><filter id="sharpen"><feConvolveMatrix order="3" preserveAlpha="true" kernelMatrix="0 -0.3 0 -0.3 2.2 -0.3 0 -0.3 0"/></filter></svg>
+<canvas id="out" class="mirror" width="480" height="832"></canvas>
 <video id="pip" class="mirror" playsinline muted autoplay></video>
 
 <div class="top">
@@ -57,7 +55,7 @@
   <div class="chip"><img id="gimg" alt=""><span id="gname">Live try-on</span></div>
   <button class="btn" id="flip" aria-label="Flip camera">⟲</button>
 </div>
-<div class="badge" id="badge"><i></i><span id="left">LIVE</span></div>
+<div class="badge" id="badge"><i></i><span id="left">LIVE</span><span id="rate" style="opacity:.7;font-weight:600"></span></div>
 
 <div class="panel">
   <div class="strip hidden" id="strip" aria-label="Change garment"></div>
@@ -81,7 +79,6 @@
   const $ = id => document.getElementById(id)
   const cam = $('cam'), pip = $('pip'), out = $('out'), enc = $('enc')
   const octx = out.getContext('2d'), ectx = enc.getContext('2d')
-  // The GPU sends 480x832; draw it at 2x with high-quality smoothing so the phone's own upscale stays clean.
   octx.imageSmoothingEnabled = true
   octx.imageSmoothingQuality = 'high'
   const post = m => { try { window.ReactNativeWebView?.postMessage(JSON.stringify(m)) } catch (_) {} }
@@ -120,13 +117,42 @@
     ectx.drawImage(cam, (W - dw) / 2, (H - dh) / 2, dw, dh)
     return true
   }
+  /* Camera frames are cropped + resized by the browser (createImageBitmap) and JPEG-encoded on a background
+   * thread (OffscreenCanvas in a Worker), so the page's main thread stays free and the phone can keep 30 FPS.
+   * Older WebViews without OffscreenCanvas fall back to the main-thread canvas. */
+  const stats = { up: 0, down: 0 }
+  let encoder = null
+  try {
+    if (typeof OffscreenCanvas === 'function' && typeof createImageBitmap === 'function') {
+      const src = `const c = new OffscreenCanvas(${W}, ${H}), x = c.getContext('2d');
+        onmessage = async e => { x.drawImage(e.data, 0, 0, ${W}, ${H}); e.data.close(); postMessage(await c.convertToBlob({ type: 'image/jpeg', quality: 0.6 })) }`
+      encoder = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })))
+      encoder.onmessage = e => { inflight--; if (sending && ws && ws.readyState === 1) { ws.send(e.data); stats.up++ } }
+      encoder.onerror = () => { encoder = null; inflight = 0 }
+    }
+  } catch (_) { encoder = null }
+  function grab() { // centre crop to the 480x832 portrait frame, resized in the same step
+    const vw = cam.videoWidth, vh = cam.videoHeight
+    if (!vw || !vh) return null
+    const s = Math.min(vw / W, vh / H), sw = W * s, sh = H * s
+    return createImageBitmap(cam, (vw - sw) / 2, (vh - sh) / 2, sw, sh, { resizeWidth: W, resizeHeight: H, resizeQuality: 'medium' })
+  }
   function sendLoop() {
     if (!sending) return
     setTimeout(sendLoop, 1000 / FPS)
-    if (!ws || ws.readyState !== 1 || inflight > 1 || ws.bufferedAmount > 400000 || !drawFrame()) return
+    if (!ws || ws.readyState !== 1 || inflight > 2 || ws.bufferedAmount > 300000) return
+    if (encoder) {
+      const job = grab()
+      if (!job) return
+      inflight++
+      job.then(bmp => encoder ? encoder.postMessage(bmp, [bmp]) : (bmp.close(), inflight--), () => { inflight-- })
+      return
+    }
+    if (inflight > 1 || !drawFrame()) return
     inflight++
-    enc.toBlob(b => { inflight--; if (b && sending && ws && ws.readyState === 1) ws.send(b) }, 'image/jpeg', 0.6) // ~25 KB a frame: the GPU works at 480x832, so this costs no visible quality
+    enc.toBlob(b => { inflight--; if (b && sending && ws && ws.readyState === 1) { ws.send(b); stats.up++ } }, 'image/jpeg', 0.6) // ~25 KB a frame
   }
+  setInterval(() => { if (phase === 'live') $('rate').textContent = ` · ↑${stats.up} ↓${stats.down} fps`; stats.up = 0; stats.down = 0 }, 1000)
 
   /* ---------- GPU stream ---------- */
   function stopStream() {
@@ -233,7 +259,7 @@
     nextAt = Math.max(nextAt + 1000 / (fps * adjust), now - 50)
     const bmp = queue.shift()
     octx.drawImage(bmp, 0, 0, out.width, out.height)
-    watchSpeed(now)
+    stats.down++
     bmp.close?.()
     if (!out.classList.contains('on')) {
       out.classList.add('on')
@@ -243,17 +269,6 @@
     }
   }
   requestAnimationFrame(render)
-  // If the phone cannot keep up with the sharpening filter, turn the filter off.
-  let fpsStart = 0, fpsFrames = 0, sharpChecked = false
-  function watchSpeed(now) {
-    if (sharpChecked) return
-    if (!fpsStart) fpsStart = now
-    fpsFrames++
-    if (now - fpsStart < 3000) return
-    const shown = fpsFrames * 1000 / (now - fpsStart)
-    if (shown < 0.8 * Math.max(8, Math.min(30, rate))) out.classList.remove('sharp')
-    sharpChecked = true
-  }
   /* ---------- change garment while live ---------- */
   let garments = []
   function flash(title, sub) {
