@@ -16,6 +16,8 @@ Endpoints (on WORKER_PORT, reachable on the Vast public port and through the tun
                               -> {"ready", "loading", "active", "live_url", "error"}
   WS   /ws?t=<sid>.<exp>.<sig> sig = base64url(HMAC-SHA256(WORKER_TOKEN, "<sid>.<exp>"))
                               -> the studio's /ws, closed when <exp> (unix seconds) passes
+  POST /rtc/offer             header X-Worker-Token; body {"t", "sdp", "type": "offer", "ice_servers"}
+                              -> {"sdp", "type": "answer"}: WebRTC H.264 stream (rtc.py) via our TURN relay
 """
 from __future__ import annotations
 
@@ -44,6 +46,14 @@ CLOUDFLARED = os.environ.get("CLOUDFLARED", "/root/drape/cloudflared")
 SERVER = os.environ.get("DRAPE_SERVER", "").rstrip("/")  # set: report in to the server (no open port needed)
 VAST_ID = os.environ.get("VAST_ID") or os.environ.get("CONTAINER_ID") or ""
 TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+
+try:  # WebRTC (rtc.py, needs aiortc): optional, the WebSocket route keeps working without it
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import rtc
+    RTC_ERROR = ""
+except Exception as _e:  # noqa: BLE001
+    rtc = None
+    RTC_ERROR = f"{type(_e).__name__}: {_e}"[:160]
 
 app = FastAPI(title="drape-gpu-worker", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -297,7 +307,8 @@ def status():
 @app.get("/health")
 def health():
     s = status()
-    return {"ok": True, "ready": s["ready"], "loading": s["loading"], "active": s["active"], "error": s["error"]}
+    return {"ok": True, "ready": s["ready"], "loading": s["loading"], "active": s["active"], "error": s["error"],
+            "webrtc": rtc is not None}
 
 
 @app.post("/heartbeat")
@@ -310,6 +321,37 @@ def heartbeat(body: dict, x_worker_token: str | None = Header(default=None)):
     state["deadline"] = time.time() + seconds
     apply_steps(body.get("steps"))
     return status()
+
+
+def _stream_started():
+    state["active"] += 1
+
+
+def _stream_ended():
+    state["active"] = max(0, state["active"] - 1)
+    state["last_stream_end"] = time.time()
+
+
+@app.post("/rtc/offer")
+async def rtc_offer(body: dict, x_worker_token: str | None = Header(default=None)):
+    """WebRTC handshake, called by the Drape server (worker key) for a signed session (token t)."""
+    check_token(x_worker_token)
+    if rtc is None:
+        raise HTTPException(status_code=404, detail=f"webrtc unavailable: {RTC_ERROR}")
+    exp = session_ok(str(body.get("t", "")))
+    if not exp:
+        raise HTTPException(status_code=401, detail="bad session token")
+    sdp = str(body.get("sdp", ""))
+    if body.get("type") != "offer" or not sdp:
+        raise HTTPException(status_code=400, detail="bad offer")
+    if not state["studio_loaded"]:
+        raise HTTPException(status_code=409, detail="model still loading")
+    try:
+        return await rtc.answer_offer(sdp, exp, body.get("ice_servers") or [], STUDIO.replace("http", "ws", 1) + "/ws",
+                                      _stream_started, _stream_ended)
+    except Exception as e:  # noqa: BLE001
+        log("rtc offer failed", type(e).__name__, str(e)[:160])
+        raise HTTPException(status_code=500, detail="webrtc setup failed")
 
 
 @app.websocket("/ws")

@@ -10,8 +10,8 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --env-file-if-exists=.env --watch server.js",
-    "test": "node --test --test-concurrency=1 tests/api.test.js",
-    "create-admin": "node scripts/create-admin.js"
+    "test": "node --test --test-concurrency=1 ../tests/server.test.js",
+    "create-admin": "node --env-file-if-exists=.env server.js create-admin"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

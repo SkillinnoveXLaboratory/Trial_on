@@ -1,30 +1,40 @@
 // End-to-end API tests: in-memory MongoDB, fake Vast.ai and fake GPU worker.
-//   npm test
+//   cd server && npm test        (tests the single-file server/server.js)
 import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHmac as hmacFor } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+
+// packages are installed in server/node_modules: resolve them from there
+const fromServer = createRequire(new URL('../server/package.json', import.meta.url))
+const pkg = name => import(pathToFileURL(fromServer.resolve(name)).href)
 
 process.env.NODE_ENV = 'test'
+process.env.DRAPE_NO_START = '1' // import server.js without starting it
 process.env.JWT_SECRET = 'test-secret-test-secret-test-secret-123456'
 process.env.WORKER_TOKEN = 'worker-token-for-tests-1234567890'
 // WORKER_TOKEN for rented GPUs, or an imported GPU's own key (any instance id: the fake worker does not know it)
 const validWorkerKey = k => k === process.env.WORKER_TOKEN || /^[a-f0-9]{64}$/.test(k || '')
 process.env.MONGOMS_VERSION ??= '7.0.24'
 
-const { MongoMemoryServer } = await import('mongodb-memory-server')
-const mongoose = (await import('mongoose')).default
+const { MongoMemoryServer } = await pkg('mongodb-memory-server')
+const mongoose = (await pkg('mongoose')).default
 const mongod = await MongoMemoryServer.create()
 process.env.MONGODB_URI = mongod.getUri()
 
-const { createApp, seedDemoCatalogue } = await import('../src/app.js')
-const { User, Job, GpuServer, Product, Image, Settings, Transaction } = await import('../src/models.js')
-const { hashPassword } = await import('../src/auth.js')
-const { clearSettingsCache } = await import('../src/services.js')
-const { setVastClient, normaliseOffers } = await import('../src/vast.js')
-const gpu = await import('../src/gpu.js')
-const gpuSetup = await import('../src/gpu-setup.js')
-const { attachRelay } = await import('../src/relay.js')
-const { WebSocket, WebSocketServer } = await import('ws')
+const drape = await import('../server/server.js')
+const { createApp, seedDemoCatalogue } = drape
+const { User, Job, GpuServer, Product, Image, Settings, Transaction } = drape
+const { hashPassword } = drape
+const { clearSettingsCache } = drape
+const { setVastClient, normaliseOffers } = drape
+const gpu = drape // GPU manager exports
+const gpuSetup = drape // GPU auto-setup exports
+const { attachRelay } = drape
+const { config: serverConfig } = drape
+const WebSocket = (await pkg('ws')).default // the CommonJS build: WebSocket, with WebSocketServer on it
+const { WebSocketServer } = WebSocket
 const sshRuns = [] // the SSH step is faked: [vastId, command]
 gpuSetup.setSshImpl(async (srv, command) => { sshRuns.push([srv.vastId, command]) })
 
@@ -541,6 +551,7 @@ describe('Live try-on with auto-rented GPUs', () => {
   let org
   let product
   const ready = new Set() // worker hosts whose studio + tunnel are up
+  const rtcCalls = [] // WebRTC offers the server forwarded to a worker
   const TUNNEL = host => `https://${host.replace(/[.:]/g, '-')}.trycloudflare.com`
   const boot = id => Object.assign(fake.instances.get(id), { actual_status: 'running', intended_status: 'running', public_ipaddr: `10.1.0.${id % 250}`, ports: { '8000/tcp': [{ HostIp: '0.0.0.0', HostPort: '41000' }] } })
   const hostOf = id => `10.1.0.${id % 250}:41000`
@@ -576,6 +587,10 @@ describe('Live try-on with auto-rented GPUs', () => {
     gpu.setWorkerFetch(async (url, init) => {
       const host = new URL(url).host
       assert.ok(validWorkerKey(init.headers['X-Worker-Token'], url))
+      if (new URL(url).pathname === '/rtc/offer') {
+        rtcCalls.push(JSON.parse(init.body))
+        return new Response(JSON.stringify({ sdp: 'v=0 fake answer', type: 'answer' }), { headers: { 'content-type': 'application/json' } })
+      }
       const up = ready.has(host)
       return new Response(JSON.stringify({ ready: up, loading: !up, active: 0, live_url: up ? TUNNEL(host) : '' }), { headers: { 'content-type': 'application/json' } })
     })
@@ -764,6 +779,46 @@ describe('Live try-on with auto-rented GPUs', () => {
       await GpuServer.deleteOne({ vastId: 8800 })
       fake.instances.delete(8800)
       gpuWs.close()
+    }
+  })
+
+  test('WebRTC: /start hands out TURN credentials and /rtc forwards the offer to the GPU', async () => {
+    const offer = 'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n'
+    await GpuServer.create({ vastId: 8801, label: 'rtc-test', enabled: true, priority: 0, lastStatus: 'running', intendedStatus: 'running', healthy: true, publicIp: '10.9.9.9', workerPort: 41999, liveUrl: '' })
+    try {
+      const off = (await api('POST', '/api/live', { token: org.token, body: { productId: product._id } })).data.session
+      const go0 = await live(`/${off.id}/start`, off.key, { method: 'POST' })
+      assert.equal(go0.status, 200, JSON.stringify(go0.data))
+      assert.equal(go0.data.rtc, undefined) // no TURN configured: WebRTC stays off
+      assert.equal((await live(`/${off.id}/rtc`, off.key, { method: 'POST', body: { type: 'offer', sdp: offer } })).status, 404)
+      await live(`/${off.id}/end`, off.key, { method: 'POST' })
+
+      Object.assign(serverConfig, { turnUrls: ['turn:203.0.113.5:3478?transport=udp'], turnSecret: 'turn-secret-for-tests-123' })
+      const s = (await api('POST', '/api/live', { token: org.token, body: { productId: product._id } })).data.session
+      assert.equal((await live(`/${s.id}/rtc`, s.key, { method: 'POST', body: { type: 'offer', sdp: offer } })).status, 409) // not started yet
+      const go = await live(`/${s.id}/start`, s.key, { method: 'POST' })
+      assert.equal(go.status, 200, JSON.stringify(go.data))
+      const turn = go.data.rtc.iceServers.find(x => x.username)
+      assert.deepEqual(turn.urls, ['turn:203.0.113.5:3478?transport=udp'])
+      assert.equal(turn.credential, hmacFor('sha1', 'turn-secret-for-tests-123').update(turn.username).digest('base64'))
+      assert.ok(Number(turn.username.split(':')[0]) > Date.now() / 1000)
+      assert.ok(!JSON.stringify(go.data).includes('turn-secret-for-tests')) // the secret never leaves the server
+
+      const ans = await live(`/${s.id}/rtc`, s.key, { method: 'POST', body: { type: 'offer', sdp: offer } })
+      assert.equal(ans.status, 200, JSON.stringify(ans.data))
+      assert.deepEqual(ans.data, { sdp: 'v=0 fake answer', type: 'answer' })
+      const sent = rtcCalls.at(-1)
+      assert.equal(sent.sdp, offer)
+      const [sid, exp, sig] = sent.t.split('.')
+      assert.equal(sid, String(s.id))
+      assert.equal(sig, hmacFor('sha256', process.env.WORKER_TOKEN).update(`${sid}.${exp}`).digest('base64url'))
+      assert.ok(sent.ice_servers.some(x => x.credential))
+      assert.equal((await live(`/${s.id}/rtc`, 'wrong-key-wrong-key-wrong', { method: 'POST', body: { type: 'offer', sdp: offer } })).status, 404)
+      assert.equal((await live(`/${s.id}/rtc`, s.key, { method: 'POST', body: { type: 'answer', sdp: offer } })).status, 400)
+      await live(`/${s.id}/end`, s.key, { method: 'POST' })
+    } finally {
+      Object.assign(serverConfig, { turnUrls: [], turnSecret: '' })
+      await GpuServer.deleteOne({ vastId: 8801 })
     }
   })
 

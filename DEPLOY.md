@@ -23,7 +23,7 @@ Secrets (API keys, tokens, database password) are only ever set as environment v
 
 ## 2. API server: Render
 
-1. Render → New → **Blueprint** → pick this GitHub repo. It reads `server/render.yaml`.
+1. Render → New → **Blueprint** → pick this GitHub repo. It reads `render.yaml` (repo root).
 2. Fill in the values Render asks for:
    - `MONGODB_URI`: the Atlas URI from step 1
    - `ALLOWED_ORIGINS`: the admin panel URL, e.g. `https://drape-admin.vercel.app` (comma-separate several)
@@ -42,7 +42,7 @@ For shops in production use the Starter plan, so the server (and the GPU idle ti
 Local development:
 ```
 cd server
-cp .env.example .env        # fill in MONGODB_URI and JWT_SECRET at least
+# create .env: the variable list is at the top of server.js (MONGODB_URI and JWT_SECRET at least)
 npm install
 npm run dev                 # http://localhost:8080
 npm test                    # 22 API tests on an in-memory database, AI and Vast mocked

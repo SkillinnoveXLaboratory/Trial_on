@@ -145,7 +145,8 @@ const STEPS = [
 ];
 
 const VIA = [
-  ["auto", "Auto", "Cloudflare link if it works, else our server"],
+  ["auto", "Auto", "WebRTC if the VPS relay is set up, else Cloudflare, else our server"],
+  ["webrtc", "WebRTC", "H.264 video through the VPS relay: smoothest; falls back if it fails"],
   ["relay", "Our server", "Always through Render: reliable, uses Render bandwidth"],
   ["tunnel", "Cloudflare only", "Direct and fastest, fails when Cloudflare blocks"],
 ];
@@ -173,7 +174,7 @@ function SpeedCard({ gpu }) {
       </div>
       <p className="text-[11px] text-gray-400 mt-3">FPS figures are estimates for an RTX 5090. Try “Fastest” on a test session and compare before using it with customers.</p>
       <p className="text-xs font-bold text-gray-700 mt-4 mb-2">Video route (phone ↔ GPU)</p>
-      <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="Video route">
+      <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Video route">
         {VIA.map(([id, label, hint]) => (
           <button key={id} type="button" role="radio" aria-checked={via === id} disabled={saveVia.isPending} onClick={() => via !== id && saveVia.mutate(id)}
             className={`rounded-xl border px-3 py-2 text-left ${via === id ? "border-blue-300 bg-blue-50" : "border-gray-200 hover:bg-slate-50"}`}>

@@ -10,15 +10,32 @@ usage: python wearact_patch.py /root/wearact_live/WearAct
    those env vars the original VAE runs.
 3. Camera: send and play at 30 FPS instead of 22.
 4. Privacy: no recording of customer streams unless WAN_RECORD_DIR is set.
+5. Size: load the 8-bit weight files written by drape_fp8.py (turned back into bf16 at load).
 
 Each edit is checked: if WearAct's code has changed and a pattern is missing, the script
 stops and says which one, instead of half-patching.
 """
+import shutil
 import sys
 from pathlib import Path
 
 root = Path(sys.argv[1] if len(sys.argv) > 1 else "/root/wearact_live/WearAct")
 MARK = "# drape:"
+
+# 5. Size: drape_fp8.py stores the DiT and T5 weights in 8 bits; these hooks turn them back into
+#    bf16 at load time. Files that were not compressed load exactly as before.
+shutil.copy(Path(__file__).with_name("drape_fp8.py"), root / "demo" / "drape_fp8.py")
+FP8_HELPER = f'''def _drape_fp8():  {MARK} loads demo/drape_fp8.py (8-bit weight files)
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))), "drape_fp8.py")
+    spec = importlib.util.spec_from_file_location("drape_fp8", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+'''
 
 
 def patch(rel, edits):
@@ -48,6 +65,19 @@ patch("demo/third_party/wan_src/utils/wan_wrapper.py", [
     ("t5 mmap",
      "map_location='cpu', weights_only=False)",
      'map_location="cpu", weights_only=False, mmap=True)'),
+    ("fp8 helper (wrapper)",
+     "class WanTextEncoder(torch.nn.Module):",
+     FP8_HELPER + "class WanTextEncoder(torch.nn.Module):"),
+    ("t5 fp8",
+     '''        self.text_encoder.load_state_dict(
+            torch.load(os.path.join(self.model_name, "models_t5_umt5-xxl-enc-bf16.pth"),
+                       map_location="cpu", weights_only=False, mmap=True)
+        )''',
+     f'''        if not _drape_fp8().load_t5_into(self.text_encoder, self.model_name):  {MARK} 8-bit copy when present
+            self.text_encoder.load_state_dict(
+                torch.load(os.path.join(self.model_name, "models_t5_umt5-xxl-enc-bf16.pth"),
+                           map_location="cpu", weights_only=False, mmap=True)
+            )'''),
     ("tiny vae loader",
      "class WanVAEWrapper(torch.nn.Module):",
      '''def _tiny_module():
@@ -98,6 +128,17 @@ class WanVAEWrapper(torch.nn.Module):'''),
 ])
 
 patch("demo/src/streamedit/backends/wan_runtime.py", [
+    ("fp8 helper (runtime)",
+     "def _load_safetensors_file(path: str) -> tuple[dict, dict | None]:",
+     FP8_HELPER + "def _load_safetensors_file(path: str) -> tuple[dict, dict | None]:"),
+    ("dit fp8",
+     "            tensors[key] = handle.get_tensor(key)\n    return tensors, metadata",
+     "            tensors[key] = handle.get_tensor(key)\n"
+     f"    return _drape_fp8().dequant(tensors), metadata  {MARK} 8-bit copy back to bf16"),
+    ("dit 8-bit runtime",
+     "        pipeline.generator.to(device=device_obj)\n",
+     "        pipeline.generator.to(device=device_obj)\n"
+     f"        _drape_fp8().quantize_runtime(pipeline.generator)  {MARK} DRAPE_QUANT=fp8|int8 (default off)\n"),
     ("checkpoint on gpu",
      '    with safe_open(path, framework="pt", device="cpu") as handle:',
      f'    _dev = "cuda" if torch.cuda.is_available() else "cpu"  {MARK} stage checkpoint on GPU, not in RAM\n'

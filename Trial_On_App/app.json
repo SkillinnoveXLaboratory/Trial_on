@@ -58,7 +58,7 @@
       "expo-status-bar"
     ],
     "extra": {
-      "apiBaseUrl": "https://trial-on.onrender.com"
+      "apiBaseUrl": "https://drape.skillinnovex.in"
     },
     "experiments": {
       "typedRoutes": false

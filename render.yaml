@@ -9,7 +9,7 @@ services:
     # Use "starter" for shops in production.
     plan: free
     rootDir: server
-    buildCommand: npm ci --omit=dev
+    buildCommand: npm install --omit=dev  # no package-lock.json: the server folder is only server.js + package.json
     startCommand: npm start
     healthCheckPath: /health
     envVars:

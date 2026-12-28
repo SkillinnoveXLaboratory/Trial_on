@@ -15,7 +15,9 @@ phone (app WebView: https://<api>/live)  ──wss──►  Cloudflare tunnel  
 | `live_demo.sh` | Installs WearAct + weights (first boot ~15 min), applies the patches, starts the studio on 127.0.0.1:7997. Can also be run by hand on any GPU. |
 | `wearact_patch.py` | Patches WearAct: fits 31 GB RAM machines, swaps in the tiny VAE, 30 FPS camera, no recording of customer streams. |
 | `wearact_tiny_vae.py` | Streaming TAEW2.2 encoder/decoder (about 8 → 22+ FPS on an RTX 5090). |
+| `drape_fp8.py` | Stores the WearAct DiT and the T5 text encoder in 8 bits on the GPU machine (weights about 24 GB → 14 GB on disk). The copies are never uploaded (WearAct is CC BY-NC-ND). `DRAPE_FP8=0` skips it. |
 | `worker.py` | Control process: Cloudflare quick tunnel (https for phone cameras), `/heartbeat` for the server, `/ws` proxy that only lets signed sessions through, self-stop if the server goes silent. |
+| `rtc.py` | WebRTC live video (optional, needs `aiortc`): H.264 camera in and try-on out through the TURN relay on the VPS (`vps/setup_turn.sh`), JSON on a data channel, paced output so WearAct's chunks play smoothly. The server's `/api/live/:id/rtc` forwards the phone's offer to the worker's `/rtc/offer`. Off unless `TURN_URLS` + `TURN_SECRET` are set on the server; the WebSocket route is the fallback. |
 
 ## How the server manages GPUs
 

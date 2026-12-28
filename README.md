@@ -17,7 +17,7 @@ Prototype/      The original web prototype (PWA), kept for reference
 ## Quick start (local)
 
 ```
-cd server && cp .env.example .env    # set MONGODB_URI and JWT_SECRET
+cd server                            # create .env from the list at the top of server.js (MONGODB_URI, JWT_SECRET)
 npm install && npm run dev            # API on :8080
 npm run create-admin -- --email you@example.com --name "Your Name"
 

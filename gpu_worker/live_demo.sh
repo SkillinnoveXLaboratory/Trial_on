@@ -13,7 +13,7 @@
 # DRAPE_TINY_VAE=0 runs the original Wan VAE instead.
 #
 # Copy to the GPU:        scp -P <PORT> gpu_worker/live_demo.sh gpu_worker/wearact_patch.py \
-#                             gpu_worker/wearact_tiny_vae.py root@<HOST>:/root/
+#                             gpu_worker/wearact_tiny_vae.py gpu_worker/drape_fp8.py root@<HOST>:/root/
 # On the GPU (as root):   bash live_demo.sh            # install + start (re-run safe)
 #                         bash live_demo.sh stop       # stop the demo
 # On your PC:             ssh -p <PORT> root@<HOST> -N -L 7997:127.0.0.1:7997
@@ -67,20 +67,26 @@ if ! "$PY" -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1
   uv pip install -q -p "$PY" torch torchvision --index-url https://download.pytorch.org/whl/cu128
 fi
 uv pip install -q -p "$PY" -r "$REPO/requirements.txt"
+case "${DRAPE_QUANT:-none}" in none|"") ;; *) uv pip install -q -p "$PY" torchao || echo "torchao install failed: 8-bit runtime off" ;; esac
 "$PY" -c "import torch; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'gpu', torch.cuda.get_device_name(0))"
 
 say "Weights (Wan2.2-TI2V-5B base + WearAct-480p, about 30 GB the first time)"
 export HF_HUB_ENABLE_HF_TRANSFER=0
-if [ ! -f "$REPO/weights/WearAct-480p/model.safetensors" ]; then
+W="$REPO/weights"
+if [ ! -f "$W/WearAct-480p/model.safetensors" ] || { [ ! -f "$W/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-bf16.pth" ] && [ ! -f "$W/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-fp8.safetensors" ]; }; then
   (cd "$REPO" && "$PY" scripts/download_weights.py --hub hf \
     --base-repo Wan-AI/Wan2.2-TI2V-5B \
     --model-repo TaobaoTmall-AlgorithmProducts/WearAct-480p \
     --output ./weights)
 fi
+if [ "${DRAPE_FP8:-1}" = "1" ]; then  # 8-bit copies of the DiT and T5: ~24 GB -> ~14 GB on disk, kept on this machine only
+  say "Compressing weights to 8-bit (first time only)"
+  "$PY" "$HERE/drape_fp8.py" "$W" || echo "8-bit compression failed: running with the full weights"
+fi
 du -sh "$REPO/weights" || true
 
 say "Drape patches (RAM fit, tiny VAE, 30 FPS camera)"
-for f in wearact_patch.py wearact_tiny_vae.py; do
+for f in wearact_patch.py wearact_tiny_vae.py drape_fp8.py; do
   [ -f "$HERE/$f" ] || { echo "missing $HERE/$f: copy it next to live_demo.sh"; exit 1; }
 done
 mkdir -p "$TAE_DIR"
@@ -97,7 +103,10 @@ fetch taew2_2_super.pth "$TAEW_SHA"
 
 TINY_ENV=()
 if [ "${DRAPE_TINY_VAE:-1}" = "1" ]; then
-  TINY_ENV=(WAN_TINY_DECODER="$TAE_DIR/taew2_2_super.pth" WAN_TINY_ENCODER="$TAE_DIR/taew2_2_super.pth")
+  TINY_ENV=(WAN_TINY_DECODER="$TAE_DIR/taew2_2_super.pth")
+  # The tiny encoder smears faces and fabric (sharpness 30.6 -> 23.6 on the test clip; the tiny
+  # decoder costs only 29.5 -> 28.4). DRAPE_TINY_ENCODER=0 keeps the full Wan encoder.
+  [ "${DRAPE_TINY_ENCODER:-1}" = "1" ] && TINY_ENV+=(WAN_TINY_ENCODER="$TAE_DIR/taew2_2_super.pth")
 fi
 
 # Generation steps per chunk: 2 = WearAct default (best quality), 1 = fastest (~1.6x, softer).

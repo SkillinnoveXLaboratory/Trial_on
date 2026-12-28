@@ -48,10 +48,12 @@ command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq cur
 if ! command -v uv >/dev/null; then curl -LsSf https://astral.sh/uv/install.sh | sh; fi
 export PATH="$HOME/.local/bin:$PATH"
 
-for f in live_demo.sh wearact_patch.py wearact_tiny_vae.py worker.py; do
+for f in live_demo.sh wearact_patch.py wearact_tiny_vae.py drape_fp8.py worker.py; do
   if curl -fsSL "$SRC/$f" -o "$D/$f.new"; then mv "$D/$f.new" "$D/$f"; else echo "download failed: $f"; fi
   [ -f "$D/$f" ] || { echo "missing $f, giving up"; exit 1; }
 done
+# optional: WebRTC live video (the worker runs without it)
+curl -fsSL "$SRC/rtc.py" -o "$D/rtc.py.new" && mv "$D/rtc.py.new" "$D/rtc.py" || echo "rtc.py not downloaded: WebRTC off"
 
 if [ ! -x "$D/cloudflared" ]; then
   curl -fsSL -o "$D/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
@@ -61,6 +63,7 @@ fi
 # The worker has its own small environment, so it answers the Drape server while WearAct installs.
 [ -x "$D/venv/bin/python" ] || uv venv -q -p 3.11 "$D/venv"
 uv pip install -q -p "$D/venv/bin/python" fastapi uvicorn websockets
+uv pip install -q -p "$D/venv/bin/python" aiortc pillow numpy || echo "aiortc install failed: WebRTC off, WebSocket route still works"
 pkill -f "[d]rape/worker.py" || true
 CLOUDFLARED="$D/cloudflared" nohup "$D/venv/bin/python" "$D/worker.py" >> "$D/worker.log" 2>&1 < /dev/null &
 echo "worker started (pid $!) on port ${WORKER_PORT:-8000}"
