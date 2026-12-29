@@ -1302,7 +1302,12 @@ async function ensureOne(servers, why, g) {
   for (const s of pool) {
     const st = serverState(s)
     const limit = s.lastHealthyAt ? RESUME_TIMEOUT_MS : START_TIMEOUT_MS
-    const since = s.lastStartAt ? Date.now() - new Date(s.lastStartAt).getTime() : 0
+    // Time "starting" counts from the later of the last start and the last healthy moment: a GPU that was
+    // ready a minute ago and is reloading its model (steps / encoder change) is not stuck.
+    const ref = Math.max(s.lastStartAt ? new Date(s.lastStartAt).getTime() : 0, s.lastHealthyAt ? new Date(s.lastHealthyAt).getTime() : 0)
+    let since = ref ? Date.now() - ref : 0
+    // Its worker still reports in (loading the model): give it the full first-boot time.
+    if (s.lastStatus === 'running' && pushRecent(s) && since < START_TIMEOUT_MS) since = 0
     // A new machine still downloading the Docker image after 15 min has a slow link: try another one.
     const slowPull = s.auto && !s.lastHealthyAt && ['loading', 'created', 'scheduling'].includes(s.lastStatus) && since > PULL_TIMEOUT_MS
     const stuck = (st === 'starting' && since > limit) || slowPull

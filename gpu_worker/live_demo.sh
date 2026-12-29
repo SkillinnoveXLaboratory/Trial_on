@@ -130,8 +130,10 @@ TINY_ENV=()
 if [ "${DRAPE_TINY_VAE:-1}" = "1" ]; then
   TINY_ENV=(WAN_TINY_DECODER="$TAE_DIR/taew2_2_super.pth")
   # The tiny encoder smears faces and fabric (sharpness 30.6 -> 23.6 on the test clip; the tiny
-  # decoder costs only 29.5 -> 28.4). DRAPE_TINY_ENCODER=0 keeps the full Wan encoder.
-  [ "${DRAPE_TINY_ENCODER:-1}" = "1" ] && TINY_ENV+=(WAN_TINY_ENCODER="$TAE_DIR/taew2_2_super.pth")
+  # decoder costs only 29.5 -> 28.4). DRAPE_TINY_ENCODER=0 (or "0" in /root/drape/tiny_encoder, kept across
+  # restarts) keeps the full Wan encoder: sharper, a little slower.
+  TINY_ENC="${DRAPE_TINY_ENCODER:-$(cat /root/drape/tiny_encoder 2>/dev/null || echo 1)}"
+  [ "$TINY_ENC" = "1" ] && TINY_ENV+=(WAN_TINY_ENCODER="$TAE_DIR/taew2_2_super.pth")
 fi
 
 # Generation steps per chunk: 2 = WearAct default (best quality), 1 = fastest (~1.6x, softer).
@@ -153,7 +155,7 @@ cd "$REPO"
 env "${TINY_ENV[@]}" "${STEP_ENV[@]}" WAN_PYTHON="$PY" WAN_REPORT_TIMING=1 \
   nohup bash demo/run.sh --single-gpu --gpus 0 --weights-dir ./weights >"$LOG" 2>&1 < /dev/null &
 echo "$STEPS" > /root/drape/steps_running 2>/dev/null || true
-echo "pid $!  ·  log: $LOG  ·  tiny VAE: ${DRAPE_TINY_VAE:-1}  ·  steps: $STEPS"
+echo "pid $!  ·  log: $LOG  ·  tiny VAE: ${DRAPE_TINY_VAE:-1} (tiny encoder: ${TINY_ENC:-1})  ·  steps: $STEPS"
 
 say "Waiting for the server (the first start compiles kernels and can take several minutes)"
 for i in $(seq 1 180); do
@@ -161,7 +163,8 @@ for i in $(seq 1 180); do
     say "READY  ·  tunnel from your PC:  ssh -p <PORT> root@<HOST> -N -L 7997:127.0.0.1:7997  ·  open http://localhost:7997"
     exit 0
   fi
-  if ! pgrep -f "$PROC" >/dev/null; then
+  # run.sh starts python a moment later: only a process missing on two checks 5 s apart counts as exited
+  if ! pgrep -f "$PROC" >/dev/null && { sleep 5; ! pgrep -f "$PROC" >/dev/null; }; then
     say "The demo exited. Last log lines:"; tail -n 40 "$LOG"; exit 1
   fi
   sleep 10
