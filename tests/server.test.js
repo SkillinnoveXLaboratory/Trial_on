@@ -864,6 +864,25 @@ describe('Live try-on with auto-rented GPUs', () => {
     const push = (k, body) => fetch(`${base}/api/gpu/worker`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': k }, body: JSON.stringify(body) })
     assert.equal((await push(process.env.WORKER_TOKEN, { vast_id: 9001, ready: true })).status, 401) // wrong key for this GPU
     assert.equal((await push(key, { vast_id: 9002, ready: true })).status, 401) // unknown GPU
+    // Drive model copy: off -> 404, wrong key -> 401, on -> folder + short-lived token (never the key file)
+    const src = (k, body) => fetch(`${base}/api/gpu/model-source`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': k }, body: JSON.stringify(body) })
+    assert.equal((await src(key, { vast_id: 9001 })).status, 404)
+    Object.assign(serverConfig, { driveFolderId: 'folder123', driveKeyFile: '/nonexistent/sa.json' })
+    drape.setDriveTokenImpl(async () => ({ token: 'ya29.test-token', expiresAt: Date.now() + 3600_000 }))
+    try {
+      assert.equal((await src(process.env.WORKER_TOKEN, { vast_id: 9001 })).status, 401)
+      const ms = await src(key, { vast_id: 9001 })
+      assert.equal(ms.status, 200)
+      const msj = await ms.json()
+      assert.equal(msj.folder_id, 'folder123')
+      assert.equal(msj.access_token, 'ya29.test-token')
+      assert.ok(Date.parse(msj.expiry) > Date.now())
+      assert.ok(!JSON.stringify(msj).includes('sa.json'))
+    } finally {
+      Object.assign(serverConfig, { driveFolderId: '', driveKeyFile: '' })
+      drape.setDriveTokenImpl(null)
+    }
+
     const mid = await push(key, { vast_id: 9001, ready: false, loading: true, setup: { stage: 'Downloading the model: 12.0 of ~30 GB', percent: 50 } })
     assert.equal(mid.status, 200)
     const prog = (await api('GET', '/api/admin/gpu/overview', { token: adminToken })).data.servers.find(x => x.vastId === 9001)

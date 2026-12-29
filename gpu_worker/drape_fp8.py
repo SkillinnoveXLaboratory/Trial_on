@@ -78,7 +78,7 @@ def load_t5_into(module, model_dir):
 def quantize_runtime(module):
     """Run the DiT's big Linear layers in 8 bits on the GPU (torchao), for speed and memory.
 
-    DRAPE_QUANT: none (default) | auto | fp8 | int8 | int8w
+    DRAPE_QUANT: none | auto (live_demo.sh default) | fp8 | int8 | int8w
       fp8   - FP8 weights and activations, per row (RTX 40xx / 50xx, H100: compute 8.9+)
       int8  - INT8 weights and activations (RTX 30xx / A-series and newer)
       int8w - INT8 weights only (saves memory, not much speed)

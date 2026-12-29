@@ -32,12 +32,17 @@
  * TURN_URLS=
  * # The static-auth-secret from the VPS (/root/turn_secret.txt there). 16+ characters.
  * TURN_SECRET=
+ * # Ready 8-bit weights in Google Drive (optional; faster GPU starts). Folder id from its Drive URL, and the
+ * # service account JSON key file (chmod 600) whose e-mail has Viewer access to that folder only.
+ * DRIVE_MODEL_FOLDER=
+ * DRIVE_SA_FILE=
  *
  * # --- limits ---
  * MAX_IMAGE_MB=8  # garment photo uploads
  * MAX_VIDEO_MB=12
  */
 import crypto from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import readline from 'node:readline'
 import bcrypt from 'bcryptjs'
 import cors from 'cors'
@@ -83,6 +88,12 @@ const config = {
   // TURN_URLS e.g. "turn:203.0.113.5:3478?transport=udp,turn:203.0.113.5:3478?transport=tcp"
   turnUrls: (env.TURN_URLS || '').split(',').map(s => s.trim()).filter(Boolean),
   turnSecret: env.TURN_SECRET || '',
+
+  // Ready 8-bit weights in Google Drive (private testing copy): GPUs copy them in place of downloading
+  // ~30 GB from Hugging Face and compressing. A Google service account with Viewer access to that one
+  // folder; its JSON key file stays on this server, GPUs only get a 1-hour read-only access token.
+  driveFolderId: (env.DRIVE_MODEL_FOLDER || '').trim(),
+  driveKeyFile: (env.DRIVE_SA_FILE || '').trim(),
 }
 
 function assertConfig() {
@@ -897,6 +908,40 @@ function iceServers(label, ttlSeconds = 3600) {
 }
 
 /* ====================================================================================================
+ * Google Drive model copy: 1-hour read-only tokens for GPUs (service account, OAuth JWT bearer flow)
+ * ==================================================================================================== */
+
+// DRIVE_SA_FILE: the service account's JSON key (chmod 600, never in git). Share only the model folder
+// with the service account's e-mail as Viewer: the token can read nothing else.
+const driveEnabled = () => !!(config.driveFolderId && config.driveKeyFile)
+let driveKey = null
+let driveCached = null // { token, expiresAt }
+let driveTokenImpl = null // tests only
+function setDriveTokenImpl(fn) { driveTokenImpl = fn; driveCached = null }
+
+async function driveAccessToken() {
+  if (driveTokenImpl) return driveTokenImpl()
+  if (driveCached && driveCached.expiresAt - Date.now() > 40 * 60_000) return driveCached // 40+ min left
+  driveKey ??= JSON.parse(readFileSync(config.driveKeyFile, 'utf8'))
+  const { client_email: iss, private_key: key, token_uri: aud = 'https://oauth2.googleapis.com/token' } = driveKey
+  if (!iss || !key) throw new Error('DRIVE_SA_FILE is not a service account key')
+  const b64 = o => Buffer.from(JSON.stringify(o)).toString('base64url')
+  const now = Math.floor(Date.now() / 1000)
+  const unsigned = `${b64({ alg: 'RS256', typ: 'JWT' })}.${b64({ iss, scope: 'https://www.googleapis.com/auth/drive.readonly', aud, iat: now, exp: now + 3600 })}`
+  const assertion = `${unsigned}.${crypto.sign('RSA-SHA256', Buffer.from(unsigned), key).toString('base64url')}`
+  const r = await fetch(aud, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }),
+    signal: AbortSignal.timeout(15_000),
+  })
+  const j = await r.json().catch(() => ({}))
+  if (!r.ok || !j.access_token) throw new Error(`Google token: HTTP ${r.status} ${j.error || ''}`.trim())
+  driveCached = { token: j.access_token, expiresAt: Date.now() + (Number(j.expires_in) || 3600) * 1000 }
+  return driveCached
+}
+
+/* ====================================================================================================
  * GPU auto setup over SSH   (was src/gpu-setup.js)
  * ==================================================================================================== */
 
@@ -1295,12 +1340,19 @@ async function ensureOne(servers, why, g) {
 }
 
 // A worker reporting in itself (POST /api/gpu/worker): needed when the GPU has no open port (rented in the Vast console).
-async function workerPush(vastId, token, body = {}) {
+// The GPU server whose worker key this is, or null.
+async function workerByKey(vastId, token) {
   const srv = await GpuServer.findOne({ vastId, lastStatus: { $ne: 'destroyed' } })
   if (!srv || !config.workerToken) return null
   const want = Buffer.from(workerKey(srv))
   const got = Buffer.from(String(token || ''))
   if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return null
+  return srv
+}
+
+async function workerPush(vastId, token, body = {}) {
+  const srv = await workerByKey(vastId, token)
+  if (!srv) return null
   const ready = body.ready === true && srv.lastStatus === 'running'
   const liveUrl = ready && /^https:\/\/[a-z0-9.-]+$/i.test(body.live_url || '') ? body.live_url : ''
   const upd = { healthy: ready, liveUrl, lastPushAt: new Date(), ...progressOf(body, ready), ...(ready ? { lastHealthyAt: new Date(), failures: 0 } : {}) }
@@ -1923,6 +1975,22 @@ liveRoutes.post('/gpu/worker', async (req, res) => {
   const out = Number.isSafeInteger(vastId) && vastId > 0 ? await workerPush(vastId, req.get('x-worker-token'), req.body) : null
   if (!out) throw httpError(401, 'Unknown GPU or wrong key')
   res.json(out)
+})
+
+// Where a starting GPU copies its 8-bit weights from: the Drive folder and a 1-hour read-only token.
+// 404 when not configured (the GPU then downloads from Hugging Face and compresses, as before).
+liveRoutes.post('/gpu/model-source', rateLimit({ windowMs: 60_000, max: 6 }), async (req, res) => {
+  const vastId = Number(req.body?.vast_id)
+  const srv = Number.isSafeInteger(vastId) && vastId > 0 ? await workerByKey(vastId, req.get('x-worker-token')) : null
+  if (!srv) throw httpError(401, 'Unknown GPU or wrong key')
+  if (!driveEnabled()) throw httpError(404, 'No Drive model copy configured', 'NO_DRIVE')
+  try {
+    const { token, expiresAt } = await driveAccessToken()
+    res.json({ kind: 'gdrive', folder_id: config.driveFolderId, access_token: token, expiry: new Date(expiresAt).toISOString() })
+  } catch (e) {
+    console.error('[drive] token failed:', e.message)
+    throw httpError(502, 'Could not get a Drive token', 'DRIVE_FAILED')
+  }
 })
 // sha(): see the live video relay
 
@@ -3636,6 +3704,9 @@ export {
   rentBody,
   turnEnabled,
   iceServers,
+  driveEnabled,
+  driveAccessToken,
+  setDriveTokenImpl,
   setSshImpl,
   setupCommandFor,
   serverBase,
@@ -3654,6 +3725,7 @@ export {
   startServer,
   stopServer,
   autoRent,
+  workerByKey,
   workerPush,
   liveServer,
   failJob,

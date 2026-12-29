@@ -67,12 +67,37 @@ if ! "$PY" -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1
   uv pip install -q -p "$PY" torch torchvision --index-url https://download.pytorch.org/whl/cu128
 fi
 uv pip install -q -p "$PY" -r "$REPO/requirements.txt"
-case "${DRAPE_QUANT:-none}" in none|"") ;; *) uv pip install -q -p "$PY" torchao || echo "torchao install failed: 8-bit runtime off" ;; esac
+export DRAPE_QUANT="${DRAPE_QUANT:-auto}"  # 8-bit DiT: fp8 on RTX 40xx/50xx (about 1.5x faster), int8 on older; none = bf16
+case "$DRAPE_QUANT" in none|"") ;; *) uv pip install -q -p "$PY" torchao || echo "torchao install failed: 8-bit runtime off" ;; esac
 "$PY" -c "import torch; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'gpu', torch.cuda.get_device_name(0))"
 
 say "Weights (Wan2.2-TI2V-5B base + WearAct-480p, about 30 GB the first time)"
 export HF_HUB_ENABLE_HF_TRANSFER=0
 W="$REPO/weights"
+have_weights() { [ -f "$W/WearAct-480p/model.safetensors" ] && { [ -f "$W/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-bf16.pth" ] || [ -f "$W/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-fp8.safetensors" ]; }; }
+drive_copy() {  # the ready 8-bit weights (12.6 GB) from the private Drive copy, if the server offers one
+  [ -n "${DRAPE_SERVER:-}" ] && [ -n "${WORKER_TOKEN:-}" ] && [[ "${VAST_ID:-}" =~ ^[0-9]+$ ]] || return 1
+  local src conf
+  src=$(curl -fsS -m 40 -X POST -H "Content-Type: application/json" -H "X-Worker-Token: $WORKER_TOKEN" \
+        -d "{\"vast_id\": $VAST_ID}" "$DRAPE_SERVER/api/gpu/model-source" 2>/dev/null) || { echo "no Drive copy offered: Hugging Face"; return 1; }
+  command -v rclone >/dev/null || curl -fsSL https://rclone.org/install.sh | bash >/dev/null 2>&1 || { echo "rclone install failed"; return 1; }
+  conf=$(umask 077; mktemp)  # 1-hour read-only token: kept only for this copy, then deleted
+  SRC_JSON="$src" "$PY" -c 'import json, os, sys
+j = json.loads(os.environ["SRC_JSON"])
+tok = json.dumps({"access_token": j["access_token"], "token_type": "Bearer", "expiry": j["expiry"]})
+open(sys.argv[1], "w").write("[d]\ntype = drive\nscope = drive.readonly\nroot_folder_id = %s\ntoken = %s\n" % (j["folder_id"], tok))' "$conf" \
+    || { rm -f "$conf"; return 1; }
+  mkdir -p "$W"
+  rclone --config "$conf" copy d:weights "$W" --transfers 8 --drive-chunk-size 64M --stats 30s --stats-one-line -v 2>&1 \
+    | grep --line-buffered -E "Transferred:|ERROR" || true
+  rm -f "$conf"
+  have_weights && "$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import drape_fp8 as d; sys.exit(0 if d.is_compressed(sys.argv[2]) else 1)' \
+    "$HERE" "$W/WearAct-480p/model.safetensors"
+}
+if ! have_weights; then
+  say "Weights: copying the ready 8-bit files from Drive"
+  drive_copy && echo "Drive copy done: no download or compression needed" || echo "Drive copy not used: downloading from Hugging Face"
+fi
 if [ ! -f "$W/WearAct-480p/model.safetensors" ] || { [ ! -f "$W/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-bf16.pth" ] && [ ! -f "$W/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-fp8.safetensors" ]; }; then
   (cd "$REPO" && "$PY" scripts/download_weights.py --hub hf \
     --base-repo Wan-AI/Wan2.2-TI2V-5B \
