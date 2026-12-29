@@ -54,6 +54,13 @@ try:  # WebRTC (rtc.py, needs aiortc): optional, the WebSocket route keeps worki
 except Exception as _e:  # noqa: BLE001
     rtc = None
     RTC_ERROR = f"{type(_e).__name__}: {_e}"[:160]
+try:  # Real-ESRGAN sharpening of every outgoing frame (drape_sr.py, needs torch)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import drape_sr
+    if drape_sr.strength() > 0:
+        drape_sr.warm_up_async()
+except Exception:  # noqa: BLE001
+    drape_sr = None
 
 app = FastAPI(title="drape-gpu-worker", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -378,6 +385,11 @@ async def ws_proxy(client: WebSocket):
             async def down():
                 async for msg in studio:
                     if isinstance(msg, bytes):
+                        if drape_sr is not None:  # sharpen every frame (Real-ESRGAN), same size
+                            try:
+                                msg = await asyncio.to_thread(drape_sr.enhance_jpeg, msg)
+                            except Exception as e:
+                                log("sr frame failed, sending plain", type(e).__name__, str(e)[:120])
                         await client.send_bytes(msg)
                     else:
                         await client.send_text(msg)

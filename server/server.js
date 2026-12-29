@@ -2066,6 +2066,7 @@ liveRoutes.get('/live/:id', async (req, res) => {
     product: { name: job.productName, brand: job.product?.brand || '' },
     minutes: s.liveMinutes,
     endsAt: job.startedAt ? endsAt(job, s.liveMinutes) : null,
+    secondsLeft: job.startedAt ? Math.max(0, Math.round((endsAt(job, s.liveMinutes) - Date.now()) / 1000)) : null,
     error: job.error || '',
   })
 })
@@ -2144,6 +2145,7 @@ liveRoutes.post('/live/:id/start', rateLimit({ windowMs: 60_000, max: 10, key: r
       ? `${proto}://${req.get('host')}/api/live/${job._id}/ws?k=${encodeURIComponent(String(req.query.k || req.get('x-live-key') || ''))}`
       : `${server.liveUrl.replace(/^https:/, 'wss:')}/ws?t=${encodeURIComponent(token)}`,
     endsAt: end,
+    secondsLeft: Math.max(0, Math.round((end - Date.now()) / 1000)), // the page counts down on its own clock from this
     prompt: buildVideoPrompt(job.product),
     ...(balance !== undefined ? { balance } : {}),
     ...(guest ? { guest } : {}),
@@ -3059,9 +3061,10 @@ const LIVE_PAGE = `<!DOCTYPE html>
   :root { --ink: #0b0b0f; --lime: #c8f169; --red: #e5484d; --glass: rgba(20, 20, 24, .55); --line: rgba(255, 255, 255, .12); }
   * { box-sizing: border-box; margin: 0; }
   html, body { height: 100%; background: #000; color: #fff; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; -webkit-user-select: none; user-select: none; }
-  #out, #outv, #cam { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-  #out, #outv { z-index: 1; opacity: 0; transition: opacity .4s; }
-  #out.on, #outv.on { opacity: 1; }
+  #out, #outv, #outfx, #cam { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #out, #outv, #outfx { z-index: 1; opacity: 0; transition: opacity .4s; }
+  #out.on, #outv.on, #outfx.on { opacity: 1; }
+  #outfx { z-index: 2; pointer-events: none; }
   #cam { z-index: 0; }
   .mirror { transform: scaleX(-1); }
   #pip { position: fixed; right: 14px; bottom: calc(150px + env(safe-area-inset-bottom)); width: 92px; height: 160px; object-fit: cover; border-radius: 14px; border: 1px solid var(--line); z-index: 3; display: none; background: #111; }
@@ -3099,6 +3102,7 @@ const LIVE_PAGE = `<!DOCTYPE html>
 <video id="cam" class="mirror" playsinline muted autoplay></video>
 <canvas id="out" class="mirror" width="480" height="832"></canvas>
 <video id="outv" class="mirror" playsinline muted autoplay></video>
+<canvas id="outfx" class="mirror"></canvas>
 <video id="pip" class="mirror" playsinline muted autoplay></video>
 
 <div class="top">
@@ -3128,10 +3132,173 @@ const LIVE_PAGE = `<!DOCTYPE html>
   const api = (p, opt = {}) => fetch(\`/api/live/\${SID}\${p}\${p.includes('?') ? '&' : '?'}k=\${encodeURIComponent(KEY)}\`, { cache: 'no-store', ...opt })
     .then(async r => { const j = await r.json().catch(() => ({})); if (!r.ok) throw Object.assign(new Error(j.error || \`Error \${r.status}\`), { status: r.status, code: j.code }); return j })
   const $ = id => document.getElementById(id)
-  const cam = $('cam'), pip = $('pip'), out = $('out'), outv = $('outv'), enc = $('enc')
+  const cam = $('cam'), pip = $('pip'), out = $('out'), outv = $('outv'), outfx = $('outfx'), enc = $('enc')
   const octx = out.getContext('2d'), ectx = enc.getContext('2d')
   octx.imageSmoothingEnabled = true
   octx.imageSmoothingQuality = 'high'
+
+  /* ---------- sharper picture on the phone's own GPU (WebGL): bicubic upscale + AMD FidelityFX RCAS ----------
+     The 480x832 try-on is enlarged to the screen (at most 1920 px tall) with a Catmull-Rom bicubic filter, then
+     sharpened with RCAS (robust contrast-adaptive sharpening) from AMD FidelityFX Super Resolution 1.0:
+     strong on soft edges, gentle on flat areas, no halos. Costs ~1-2 ms a frame on a phone GPU, nothing on the
+     server. Falls back to the plain picture without WebGL / high-precision shaders, on a GL error, or when the
+     device is too slow. "#...&fx=0" in the page address turns it off; "fx=0.5" sets a softer strength (0-1).
+     RCAS: Copyright (c) 2021 Advanced Micro Devices, Inc. MIT licence: permission is granted, free of charge,
+     to use, copy, modify, merge, publish, distribute, sublicense and/or sell copies, provided this notice is kept.
+     THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND. */
+  const fx = (() => {
+    const off = { ok: false, draw() {}, disable() {} }
+    const opt = q.get('fx')
+    if (opt === '0') return off
+    const sharp = opt !== null && opt !== '' && !Number.isNaN(Number(opt)) ? Math.max(0, Math.min(1, Number(opt))) : 0.8
+    let gl = null
+    try { gl = outfx.getContext('webgl', { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' }) } catch (_) {}
+    if (!gl) return off
+    const hp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)
+    if (!hp || hp.precision < 16) return off
+    const VS = 'attribute vec2 p; varying vec2 uv; void main() { uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }'
+    const UP = [ // Catmull-Rom bicubic in 9 bilinear taps
+      'precision highp float; uniform sampler2D t; uniform vec2 size; varying vec2 uv;',
+      'void main() {',
+      '  vec2 sp = uv * size; vec2 t1 = floor(sp - 0.5) + 0.5; vec2 f = sp - t1;',
+      '  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)); vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);',
+      '  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)); vec2 w3 = f * f * (-0.5 + 0.5 * f);',
+      '  vec2 w12 = w1 + w2; vec2 t0 = (t1 - 1.0) / size; vec2 t3 = (t1 + 2.0) / size; vec2 tm = (t1 + w2 / w12) / size;',
+      '  vec4 c = texture2D(t, vec2(t0.x, t0.y)) * w0.x * w0.y + texture2D(t, vec2(tm.x, t0.y)) * w12.x * w0.y + texture2D(t, vec2(t3.x, t0.y)) * w3.x * w0.y',
+      '         + texture2D(t, vec2(t0.x, tm.y)) * w0.x * w12.y + texture2D(t, tm) * w12.x * w12.y + texture2D(t, vec2(t3.x, tm.y)) * w3.x * w12.y',
+      '         + texture2D(t, vec2(t0.x, t3.y)) * w0.x * w3.y + texture2D(t, vec2(tm.x, t3.y)) * w12.x * w3.y + texture2D(t, vec2(t3.x, t3.y)) * w3.x * w3.y;',
+      '  gl_FragColor = vec4(clamp(c.rgb, 0.0, 1.0), 1.0);',
+      '}',
+    ].join(' ')
+    const RC = [ // FidelityFX RCAS
+      'precision highp float; uniform sampler2D t; uniform vec2 size; uniform float sharp; varying vec2 uv;',
+      'float lum(vec3 c) { return c.g + 0.5 * (c.r + c.b); }',
+      'void main() {',
+      '  vec2 px = 1.0 / size;',
+      '  vec3 b = texture2D(t, uv + vec2(0.0, px.y)).rgb; vec3 d = texture2D(t, uv - vec2(px.x, 0.0)).rgb;',
+      '  vec3 e = texture2D(t, uv).rgb;',
+      '  vec3 f = texture2D(t, uv + vec2(px.x, 0.0)).rgb; vec3 h = texture2D(t, uv - vec2(0.0, px.y)).rgb;',
+      '  vec3 mn4 = min(min(b, d), min(f, h)); vec3 mx4 = max(max(b, d), max(f, h));',
+      '  vec3 hitMin = min(mn4, e) / (4.0 * mx4 + 0.0001);',
+      '  vec3 hitMax = (1.0 - max(mx4, e)) / (4.0 * mn4 - 4.0 - 0.0001);',
+      '  vec3 l3 = max(-hitMin, hitMax);',
+      '  float lobe = max(-0.1875, min(max(l3.r, max(l3.g, l3.b)), 0.0)) * sharp;',
+      '  float bL = lum(b); float dL = lum(d); float eL = lum(e); float fL = lum(f); float hL = lum(h);',
+      '  float nz = abs(0.25 * (bL + dL + fL + hL) - eL);',
+      '  float rng = max(max(max(bL, dL), max(fL, hL)), eL) - min(min(min(bL, dL), min(fL, hL)), eL);',
+      '  lobe *= 1.0 - 0.5 * clamp(nz / max(rng, 0.0001), 0.0, 1.0);',
+      '  vec3 c = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);',
+      '  gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);',
+      '}',
+    ].join(' ')
+    function program(fs) {
+      const p = gl.createProgram()
+      for (const [type, src] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, fs]]) {
+        const s = gl.createShader(type)
+        gl.shaderSource(s, src)
+        gl.compileShader(s)
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || 'shader')
+        gl.attachShader(p, s)
+      }
+      gl.bindAttribLocation(p, 0, 'p')
+      gl.linkProgram(p)
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) || 'link')
+      return { p, t: gl.getUniformLocation(p, 't'), size: gl.getUniformLocation(p, 'size'), sharp: gl.getUniformLocation(p, 'sharp') }
+    }
+    function texture() {
+      const tx = gl.createTexture()
+      gl.bindTexture(gl.TEXTURE_2D, tx)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+      return tx
+    }
+    let up, rc, src, mid, fb
+    try {
+      up = program(UP)
+      rc = program(RC)
+      const quad = gl.createBuffer()
+      gl.bindBuffer(gl.ARRAY_BUFFER, quad)
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
+      gl.enableVertexAttribArray(0)
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
+      src = texture()
+      mid = texture()
+      fb = gl.createFramebuffer()
+    } catch (e) {
+      console.warn('[fx] off:', e.message)
+      return off
+    }
+    let sw = 0, sh = 0, ow = 0, oh = 0, frames = 0, slowMs = 0
+    let maxH = 1920 // output height cap: lowered step by step on a slow phone, the sharpening itself always stays on
+    function resize(w, h) { // the source's shape, enlarged to the size it is shown at, at most maxH px tall
+      const k = Math.max(innerWidth / w, innerHeight / h) * (window.devicePixelRatio || 1)
+      const s = Math.max(1, Math.min(k, maxH / Math.max(w, h)))
+      ow = Math.round(w * s)
+      oh = Math.round(h * s)
+      outfx.width = ow
+      outfx.height = oh
+      gl.bindTexture(gl.TEXTURE_2D, mid)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, ow, oh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb)
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, mid, 0)
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('framebuffer')
+      sw = w
+      sh = h
+    }
+    function pass(pr, target, input, w, h) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target)
+      gl.viewport(0, 0, ow, oh)
+      gl.useProgram(pr.p)
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, input)
+      gl.uniform1i(pr.t, 0)
+      gl.uniform2f(pr.size, w, h)
+      if (pr.sharp) gl.uniform1f(pr.sharp, sharp)
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    }
+    const me = {
+      ok: true,
+      draw(el) { // one new frame from the <video> (WebRTC) or the 2D canvas (relay)
+        if (!me.ok) return
+        const w = el.videoWidth || el.width, h = el.videoHeight || el.height
+        if (!w || !h || (el.readyState !== undefined && el.readyState < 2)) return
+        const t0 = performance.now()
+        try {
+          if (w !== sw || h !== sh) resize(w, h)
+          gl.bindTexture(gl.TEXTURE_2D, src)
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, el)
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+          pass(up, fb, src, w, h)
+          pass(rc, null, mid, ow, oh)
+          if (gl.getError() === gl.CONTEXT_LOST_WEBGL) throw new Error('context lost')
+        } catch (e) {
+          console.warn('[fx] off:', e.message)
+          return me.disable()
+        }
+        // slow on this device (over 12 ms a frame on average over 90 frames): sharpen at a smaller size, never switch off
+        if (frames < 90 && maxH > 1280) {
+          slowMs += performance.now() - t0
+          if (++frames === 90 && slowMs / 90 > 12) {
+            maxH = maxH > 1440 ? 1440 : 1280
+            console.warn('[fx] slow: output capped at ' + maxH + ' px')
+            frames = 0; slowMs = 0; sw = 0 // re-measure at the new size
+          }
+        }
+      },
+      disable() {
+        if (!me.ok) return
+        me.ok = false
+        const was = outfx.classList.contains('on')
+        outfx.classList.remove('on')
+        if (was) for (const el of [out, outv]) if (el.dataset.live) el.classList.add('on')
+      },
+    }
+    outfx.addEventListener('webglcontextlost', e => { e.preventDefault(); me.disable() })
+    return me
+  })()
   const post = m => { try { window.ReactNativeWebView?.postMessage(JSON.stringify(m)) } catch (_) {} }
 
   let facing = 'user', stream = null, ws = null, sending = false, inflight = 0
@@ -3161,7 +3328,7 @@ const LIVE_PAGE = `<!DOCTYPE html>
     stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } })
     cam.srcObject = pip.srcObject = stream
     const m = facing === 'user'
-    for (const el of [cam, pip, out, outv]) el.classList.toggle('mirror', m)
+    for (const el of [cam, pip, out, outv, outfx]) el.classList.toggle('mirror', m)
   }
 
   // Draw the camera into the 480x832 portrait frame the model expects (centre crop, like object-fit: cover).
@@ -3208,7 +3375,8 @@ const LIVE_PAGE = `<!DOCTYPE html>
     enc.toBlob(b => { inflight--; if (b && sending && ws && ws.readyState === 1) { ws.send(b); stats.up++ } }, 'image/jpeg', 0.5) // ~20 KB a frame
   }
   setInterval(() => {
-    if (phase === 'live') $('rate').textContent = rtcMode ? \` · ↑\${rtcIn} ↓\${stats.down || rtcOut} fps\` : \` · ↑\${stats.up} ↓\${stats.down} fps\`
+    if (phase === 'live') $('rate').textContent = (rtcMode ? \` · ↑\${rtcIn} ↓\${stats.down || rtcOut} fps\` : \` · ↑\${stats.up} ↓\${stats.down} fps\`)
+      + (rtcMode ? ' · WebRTC' : ' · relay') + (fx.ok ? ' · sharp' : '') // route + whether the phone-side sharpening runs
     stats.up = 0; stats.down = 0
   }, 1000)
 
@@ -3250,7 +3418,7 @@ const LIVE_PAGE = `<!DOCTYPE html>
   }
   function watchOut() { // count shown frames and reveal the video on the first real one
     if (!outv.requestVideoFrameCallback) { outv.addEventListener('playing', () => markLive(outv), { once: true }); return }
-    const cb = () => { if (!rtcMode) return; stats.down++; markLive(outv); outv.requestVideoFrameCallback(cb) }
+    const cb = () => { if (!rtcMode) return; stats.down++; fx.draw(outv); markLive(outv); outv.requestVideoFrameCallback(cb) }
     outv.requestVideoFrameCallback(cb)
   }
   async function startRtc(start) {
@@ -3301,7 +3469,7 @@ const LIVE_PAGE = `<!DOCTYPE html>
     if (start.balance !== undefined) post({ type: 'balance', balance: start.balance })
     if (start.guest) post({ type: 'guest', ...start.guest })
     prompt = start.prompt
-    endsAt = new Date(start.endsAt).getTime()
+    endsAt = Number.isFinite(start.secondsLeft) ? Date.now() + start.secondsLeft * 1000 : new Date(start.endsAt).getTime()
     if (start.rtc && !noRtc && window.RTCPeerConnection) {
       try { return await startRtc(start) } catch (_) { noRtc = true; cleanupRtc() } // fall back to the WebSocket route
       if (closed || phase === 'ended') return
@@ -3383,6 +3551,7 @@ const LIVE_PAGE = `<!DOCTYPE html>
   }
   function render(now) {
     requestAnimationFrame(render)
+    if (rtcMode && fx.ok && !outv.requestVideoFrameCallback) fx.draw(outv) // older WebViews: redraw every screen frame
     if (!playing) {
       if (queue.length < PREBUFFER) return
       playing = true
@@ -3396,13 +3565,16 @@ const LIVE_PAGE = `<!DOCTYPE html>
     nextAt = Math.max(nextAt + 1000 / (fps * adjust), now - 50)
     const bmp = queue.shift()
     octx.drawImage(bmp, 0, 0, out.width, out.height)
+    fx.draw(out)
     stats.down++
     bmp.close?.()
     markLive(out)
   }
-  function markLive(el) { // first try-on frame: show it over the camera
-    if (el.classList.contains('on')) return
-    el.classList.add('on')
+  function markLive(el) { // first try-on frame: show it over the camera (the sharpened copy when it works)
+    el.dataset.live = '1'
+    const shown = fx.ok ? outfx : el
+    if (shown.classList.contains('on')) return
+    shown.classList.add('on')
     if (!changing) $('card').classList.add('hidden')
     pip.style.display = 'block'
     $('badge').style.display = 'flex'
@@ -3475,6 +3647,9 @@ const LIVE_PAGE = `<!DOCTYPE html>
     api('/end', { method: 'POST' }).catch(() => {})
     out.classList.remove('on')
     outv.classList.remove('on')
+    outfx.classList.remove('on')
+    delete out.dataset.live
+    delete outv.dataset.live
     pip.style.display = 'none'
     $('badge').style.display = 'none'
     show('Your live try-on has ended', 'Start another from the app.', { spin: false, actions: true })

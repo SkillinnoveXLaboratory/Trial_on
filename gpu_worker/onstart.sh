@@ -54,6 +54,9 @@ for f in live_demo.sh wearact_patch.py wearact_tiny_vae.py drape_fp8.py worker.p
 done
 # optional: WebRTC live video (the worker runs without it)
 curl -fsSL "$SRC/rtc.py" -o "$D/rtc.py.new" && mv "$D/rtc.py.new" "$D/rtc.py" || echo "rtc.py not downloaded: WebRTC off"
+# Real-ESRGAN sharpening of every live frame: on by default (strength 0.5; "0" in $D/sr turns it off)
+curl -fsSL "$SRC/drape_sr.py" -o "$D/drape_sr.py.new" && mv "$D/drape_sr.py.new" "$D/drape_sr.py" || echo "drape_sr.py not downloaded: frames not sharpened"
+[ -f "$D/sr" ] || echo 0.5 > "$D/sr"
 
 if [ ! -x "$D/cloudflared" ]; then
   curl -fsSL -o "$D/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
@@ -67,6 +70,9 @@ uv pip install -q -p "$D/venv/bin/python" aiortc pillow numpy || echo "aiortc in
 pkill -f "[d]rape/worker.py" || true
 CLOUDFLARED="$D/cloudflared" nohup "$D/venv/bin/python" "$D/worker.py" >> "$D/worker.log" 2>&1 < /dev/null &
 echo "worker started (pid $!) on port ${WORKER_PORT:-8000}"
+# torch for the frame sharpening, in the background while WearAct installs (the worker picks it up within a minute)
+( uv pip install -q -p "$D/venv/bin/python" torch --index-url https://download.pytorch.org/whl/cu128 \
+    && echo "torch ready for frame sharpening" || echo "torch install failed: frames not sharpened" ) &
 
 # WearAct live studio (installs on the first boot, then starts; waits until it answers).
 bash "$D/live_demo.sh"

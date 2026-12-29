@@ -18,6 +18,7 @@ import asyncio
 import collections
 import io
 import json
+import os
 import time
 from fractions import Fraction
 
@@ -28,6 +29,11 @@ from aiortc import (MediaStreamTrack, RTCConfiguration, RTCIceServer, RTCPeerCon
 from av import VideoFrame
 from PIL import Image
 
+try:  # optional Real-ESRGAN sharpening of the outgoing frames (needs torch; off unless /root/drape/sr is set)
+    import drape_sr
+except Exception:  # pragma: no cover
+    drape_sr = None
+
 W, H = 480, 832  # the frame WearAct expects (portrait)
 IN_JPEG_QUALITY = 90  # local hop to the studio: quality is free here
 PREBUFFER, MAX_QUEUE = 6, 48
@@ -36,8 +42,23 @@ CLOCK = 90000
 sessions: set = set()
 
 
-def tune_bitrates(start=2_500_000, low=800_000, high=4_000_000):
-    """aiortc starts video at 0.5-1 Mbit/s; a 480x832 try-on looks soft below ~2 Mbit/s."""
+def _mbit(name: str, default: float) -> int:
+    """A bitrate in Mbit/s from the environment (DRAPE_RTC_MIN / _START / _MAX) or /root/drape/rtc_min etc."""
+    try:
+        val = os.environ.get(name) or open("/root/drape/" + name[6:].lower()).read().strip()
+        return int(float(val) * 1_000_000)
+    except Exception:  # noqa: BLE001
+        return int(default * 1_000_000)
+
+
+def tune_bitrates(start=None, low=None, high=None):
+    """aiortc starts video at 0.5-1 Mbit/s and lowers it to its floor when the network looks busy, which turned the
+    sharpened 720x1248 picture hazy a minute into a session. The floor is 3 Mbit/s now, so the picture stays sharp
+    (on a link that cannot carry that, frames are late rather than blurred)."""
+    start = start or _mbit("DRAPE_RTC_START", 4.5)
+    low = low or _mbit("DRAPE_RTC_MIN", 3)
+    high = high or _mbit("DRAPE_RTC_MAX", 8)
+    print(f"[rtc] video bitrate {low / 1e6:g}-{high / 1e6:g} Mbit/s (start {start / 1e6:g})", flush=True)
     try:
         from aiortc.codecs import h264, vpx
         for mod in (h264, vpx):
@@ -69,6 +90,22 @@ def to_jpeg(rgb: np.ndarray) -> bytes:
 
 def from_jpeg(data: bytes) -> np.ndarray:
     return np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
+
+
+def studio_frame(data: bytes) -> np.ndarray:
+    """A try-on frame from the studio, sharpened with Real-ESRGAN when it is switched on."""
+    rgb = from_jpeg(data)
+    enh = drape_sr.get() if drape_sr else None
+    if enh is not None:
+        try:
+            return enh(rgb)
+        except Exception as e:
+            print(f"[sr] frame failed, sending plain: {e}", flush=True)
+    return rgb
+
+
+if drape_sr is not None and drape_sr.strength() > 0:
+    drape_sr.warm_up_async()
 
 
 class PacedTrack(MediaStreamTrack):
@@ -198,7 +235,7 @@ class Session:
             async for msg in studio:
                 if isinstance(msg, bytes):
                     try:
-                        self.out.push(await asyncio.to_thread(from_jpeg, msg))
+                        self.out.push(await asyncio.to_thread(studio_frame, msg))
                     except Exception:
                         pass
                     continue

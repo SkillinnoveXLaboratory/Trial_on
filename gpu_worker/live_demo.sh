@@ -132,7 +132,7 @@ if [ "${DRAPE_TINY_VAE:-1}" = "1" ]; then
   # The tiny encoder smears faces and fabric (sharpness 30.6 -> 23.6 on the test clip; the tiny
   # decoder costs only 29.5 -> 28.4). DRAPE_TINY_ENCODER=0 (or "0" in /root/drape/tiny_encoder, kept across
   # restarts) keeps the full Wan encoder: sharper, a little slower.
-  TINY_ENC="${DRAPE_TINY_ENCODER:-$(cat /root/drape/tiny_encoder 2>/dev/null || echo 1)}"
+  TINY_ENC="${DRAPE_TINY_ENCODER:-$(cat /root/drape/tiny_encoder 2>/dev/null || echo 1)}"  # default 1: tiny encoder, full FPS ("0" = sharper, slower)
   [ "$TINY_ENC" = "1" ] && TINY_ENV+=(WAN_TINY_ENCODER="$TAE_DIR/taew2_2_super.pth")
 fi
 
