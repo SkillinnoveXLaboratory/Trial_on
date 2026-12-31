@@ -61,13 +61,13 @@ export default function UserDetail() {
               </div>
             </div>
             {isOrg && (
-              <div className="rounded-xl bg-[#1e1f29] text-white p-4 mb-4 flex items-center justify-between">
+              <div className="rounded-xl border border-line bg-gray-50 p-4 mb-4 flex items-center justify-between">
                 <div>
-                  <p className="text-[11px] uppercase tracking-wider text-[#98a6ad] font-bold">Credit balance</p>
-                  <p className="text-3xl font-bold mt-1">{u.unlimitedCredits ? <span className="text-[#c8f169]"><i className="fa-solid fa-infinity" /> Unlimited</span> : num(u.credits)}</p>
-                  {u.unlimitedCredits && <p className="text-[11px] text-[#98a6ad] mt-1">Try-ons are free · saved balance {num(u.credits)}</p>}
+                  <p className="card-label">Credit balance</p>
+                  <p className="text-[28px] font-semibold text-ink tracking-[-0.02em] mt-1">{u.unlimitedCredits ? <span><i className="fa-solid fa-infinity" /> Unlimited</span> : num(u.credits)}</p>
+                  {u.unlimitedCredits && <p className="text-[12px] text-ink-muted mt-1">Try-ons are free · saved balance {num(u.credits)}</p>}
                 </div>
-                <button type="button" title="Edit credits" onClick={() => canManage && setModal("credits")} className="w-11 h-11 rounded-full bg-[#c8f169] text-[#0b0b0f] flex items-center justify-center hover:brightness-95"><i className="fa-solid fa-pen" /></button>
+                <button type="button" title="Edit credits" onClick={() => canManage && setModal("credits")} className="w-10 h-10 rounded-lg bg-ink text-white flex items-center justify-center hover:bg-[#262626]"><i className="fa-solid fa-pen" /></button>
               </div>
             )}
             <DetailList items={[

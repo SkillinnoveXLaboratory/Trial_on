@@ -6,8 +6,8 @@ import { Badge, Card, ConfirmDialog, EmptyState, ErrorState, Field, MiniStat, Mo
 
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const POWER = [
-  ["auto", "Auto", "fa-wand-magic-sparkles", "Starts on the first live try-on and stops after the idle time. If no GPU in the pool can start, one matching the auto-rent rules is rented. Inside the schedule it stays on."],
-  ["on", "Always on", "fa-power-off", "Keeps one GPU running now, even with no customers. Costs money every hour."],
+  ["auto", "Auto", "fa-wand-magic-sparkles", "Starts a GPU for each customer who opens live try-on, up to the number of GPUs below, and stops them after the idle time. Inside the schedule all of them stay on."],
+  ["on", "Always on", "fa-power-off", "Keeps every GPU in the pool running now, even with no customers. Costs money every hour for each GPU."],
   ["off", "Off", "fa-moon", "Stops every GPU. Try-on is unavailable in the app until you switch it back on."],
 ];
 const STATE_TEXT = {
@@ -16,40 +16,103 @@ const STATE_TEXT = {
 
 function StatusHero({ data }) {
   const s = data.status;
-  const tone = { ready: "text-emerald-400", busy: "text-blue-400", starting: "text-amber-400", off: "text-gray-400", switched_off: "text-rose-400", unavailable: "text-gray-500" }[s.state];
-  const label = { ready: "Live try-on ready", busy: "Streaming", starting: "GPU starting", off: "GPU sleeping", switched_off: "Switched off", unavailable: "Not set up" }[s.state] || s.state;
+  const dot = { ready: "bg-emerald-500", busy: "bg-ink", starting: "bg-amber-500", off: "bg-ink-faint", switched_off: "bg-rose-500", unavailable: "bg-ink-faint" }[s.state] || "bg-ink-faint";
+  const label = { ready: "Live try-on ready", busy: "Every GPU has a customer", starting: "GPU starting", off: "GPU sleeping", switched_off: "Switched off", unavailable: "Not set up" }[s.state] || s.state;
   const running = data.servers.filter((x) => ["running", "loading"].includes(x.vastStatus) && x.intendedStatus !== "stopped");
   const burn = running.reduce((sum, x) => sum + (x.pricePerHour || 0), 0);
+  const live = data.servers.filter((x) => x.live).length;
+  const credit = data.credit;
+  const creditText = !credit ? "…" : credit.credit != null ? usd(credit.credit, 2) : "—";
   return (
-    <div className="col-span-12 xl:col-span-7 card bg-[#1e1f29] border-[#1e1f29] text-white">
+    <div className="col-span-12 xl:col-span-7 card">
       <div className="flex items-start justify-between gap-4">
-        <div>
-          <p className="text-[11px] font-bold uppercase tracking-wider text-[#98a6ad]">WearAct GPU pool</p>
-          <p className={`text-2xl font-bold mt-1 flex items-center gap-2 ${tone}`}>
-            <span className={`w-2.5 h-2.5 rounded-full bg-current ${s.state === "starting" ? "pulse-dot" : ""}`} />{label}
+        <div className="min-w-0">
+          <p className="card-label">WearAct GPU pool</p>
+          <p className="text-[24px] font-semibold text-ink tracking-[-0.02em] mt-1 flex items-center gap-2.5">
+            <span className={`w-2.5 h-2.5 rounded-full ${dot} ${s.state === "starting" ? "pulse-dot" : ""}`} />{label}
           </p>
-          <p className="text-xs text-[#98a6ad] mt-1">
+          <p className="text-[13px] text-ink-muted mt-1">
             {s.state === "starting" ? `About ${duration(s.etaSeconds)} until ready · ` : ""}
-            {s.queue ? `${s.queue} live try-on${s.queue > 1 ? "s" : ""} waiting` : "No one waiting"}
+            {s.state === "busy" && s.etaSeconds ? `Next GPU frees up in about ${duration(s.etaSeconds)} · ` : ""}
+            {s.queue ? `${s.queue} customer${s.queue > 1 ? "s" : ""} waiting` : "No one waiting"}
           </p>
         </div>
-        <div className="w-14 h-14 rounded-xl bg-[#272936] flex items-center justify-center flex-shrink-0"><i className="fa-solid fa-microchip text-2xl text-[#c8f169]" /></div>
+        <div className="icon-tile w-14 h-14 text-ink flex-shrink-0"><i className="fa-solid fa-microchip text-xl" /></div>
       </div>
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mt-6 pt-4 border-t border-[#2d303e]">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 mt-5">
         {[
-          ["Servers", num(data.servers.length)],
+          ["Vast.ai credit", creditText, credit?.hoursLeft != null ? `about ${credit.hoursLeft} h left` : ""],
+          ["GPUs", num(data.servers.length)],
           ["Running", num(running.length)],
+          ["Customers live", num(live)],
           ["Cost now", `${usd(burn, 2)}/h`],
           ["Last check", ago(data.manager.lastTickAt)],
-        ].map(([k, v]) => (
-          <div key={k}><p className="text-[10px] uppercase tracking-wider font-bold text-[#50586c]">{k}</p><p className="text-sm font-bold mt-0.5">{v}</p></div>
+        ].map(([k, v, sub]) => (
+          <div key={k} className="rounded-lg bg-gray-50 px-3 py-2.5"><p className="text-[11px] text-ink-muted">{k}</p><p className="text-[15px] font-semibold text-ink mt-0.5 truncate">{v}</p>{sub ? <p className="text-[10.5px] text-ink-faint truncate">{sub}</p> : null}</div>
         ))}
       </div>
       {data.manager.lastError && (
-        <div className="flex flex-wrap items-center gap-3 mt-3">
-          <p className="text-[11px] text-rose-300"><i className="fa-solid fa-triangle-exclamation" /> {data.manager.lastError}</p>
-        </div>
+        <p className="text-[12px] text-rose-600 mt-3"><i className="fa-solid fa-triangle-exclamation" /> {data.manager.lastError}</p>
       )}
+    </div>
+  );
+}
+
+// GPU pool size: one live customer per GPU. "Add GPU" rents one more straight away (the cheapest inside the
+// auto-rent rules, or the best available one when nothing matches); minus lowers the number to keep.
+function PoolCard({ gpu, servers, canRent, renting }) {
+  const toast = useToast();
+  const size = gpu.poolSize || 1;
+  const inv = ["/admin/gpu/overview", "/gpu/status", "/admin/stats"];
+  const add = useAction(() => api("/admin/gpu/add", { method: "POST", timeout: 90000 }), {
+    invalidate: inv,
+    onSuccess: (out) => toast(out.fallback
+      ? `Nothing matched your rules, so the best available GPU was added: ${out.server.gpuName} at ${usd(out.server.pricePerHour, 2)}/h. It sets itself up (about 10–20 min).`
+      : `GPU added: ${out.server.gpuName} at ${usd(out.server.pricePerHour, 2)}/h. It sets itself up (about 10–20 min).`),
+    onError: (err) => toast(err.message, "error"),
+  });
+  const setSize = useAction((n) => api("/admin/settings", { method: "PUT", body: { gpu: { poolSize: n } } }), {
+    invalidate: inv,
+    onSuccess: (_o, n) => toast(`Pool size ${n}. Idle GPUs above it are stopped.`),
+    onError: (err) => toast(err.message, "error"),
+  });
+  const active = servers.filter((s) => s.enabled).length;
+  const live = servers.filter((s) => s.live).length;
+  const ready = servers.filter((s) => s.state === "ready" && !s.live).length;
+  const starting = servers.filter((s) => s.state === "starting").length;
+  const busy = add.isPending || renting;
+  const off = gpu.power === "off";
+  const lo = gpu.minPricePerHour ?? 0;
+  const hi = gpu.maxPricePerHour;
+  return (
+    <div className="col-span-12 card">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+        <div className="min-w-0">
+          <h2 className="card-title">GPUs for live try-on</h2>
+          <p className="text-[12px] text-ink-muted mt-1 max-w-2xl leading-relaxed">
+            Each GPU serves one customer at a time at full speed (about 20–25 FPS, every frame enhanced). Add GPUs to serve more shops at the same time, up to 10.
+            New GPUs follow your auto-rent rules ({(gpu.gpuNames || []).join(", ") || "any GPU"}, {usd(lo, 2)}–{usd(hi, 2)}/h); if none is free, the best available one up to {usd(gpu.fallbackMaxPrice || 1, 2)}/h is added.
+          </p>
+        </div>
+        <div className="flex items-center gap-3 flex-shrink-0">
+          <div className="flex items-center h-10 rounded-lg border border-line-strong bg-white shadow-card">
+            <button type="button" className="w-10 h-full flex items-center justify-center text-ink-muted hover:text-ink disabled:opacity-40" aria-label="One GPU fewer" disabled={size <= 1 || setSize.isPending} onClick={() => setSize.mutate(size - 1)}><i className="fa-solid fa-minus text-[11px]" /></button>
+            <div className="px-3 text-center border-x border-line min-w-[84px]"><p className="text-[18px] font-semibold text-ink leading-none">{size}</p><p className="text-[10px] text-ink-muted mt-0.5">GPU{size === 1 ? "" : "s"} max</p></div>
+            <button type="button" className="w-10 h-full flex items-center justify-center text-ink-muted hover:text-ink disabled:opacity-40" aria-label="Allow one GPU more" disabled={size >= 10 || setSize.isPending} onClick={() => setSize.mutate(size + 1)}><i className="fa-solid fa-plus text-[11px]" /></button>
+          </div>
+          <button type="button" className="btn-primary h-10 px-4" disabled={!canRent || off || busy || active >= 10}
+            title={!canRent ? "Set VAST_API_KEY and WORKER_TOKEN on the server first" : off ? "Choose Auto or Always on first" : active >= 10 ? "10 GPUs is the maximum" : ""}
+            onClick={() => add.mutate()}>
+            <i className={`fa-solid ${busy ? "fa-circle-notch fa-spin" : "fa-plus"} text-[11px]`} /> {busy ? "Adding GPU…" : "Add GPU"}
+          </button>
+        </div>
+      </div>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-5">
+        {[["In the pool", active], ["Free now", ready], ["Customer live", live], ["Setting up", starting]].map(([k, v]) => (
+          <div key={k} className="rounded-lg bg-gray-50 px-3 py-2.5"><p className="text-[11px] text-ink-muted">{k}</p><p className="text-[15px] font-semibold text-ink mt-0.5">{num(v)}</p></div>
+        ))}
+      </div>
+      {off && <p className="text-[12px] text-amber-700 mt-3"><i className="fa-solid fa-circle-info" /> Live try-on is switched off. Choose Auto or Always on above to add GPUs.</p>}
     </div>
   );
 }
@@ -74,9 +137,9 @@ function PowerCard({ gpu }) {
           <button
             key={id} type="button" role="radio" aria-checked={current === id} disabled={power.isPending}
             onClick={() => current !== id && power.mutate(id)}
-            className={`rounded-xl border px-3 py-3 text-left transition-colors ${current === id ? (id === "off" ? "border-rose-300 bg-rose-50" : id === "on" ? "border-emerald-300 bg-emerald-50" : "border-blue-300 bg-blue-50") : "border-gray-200 hover:bg-slate-50"}`}
+            className={`rounded-xl border px-3 py-3 text-left transition-colors ${current === id ? (id === "off" ? "border-rose-400 ring-1 ring-rose-400 bg-rose-50/40" : "border-ink ring-1 ring-ink bg-white") : "border-gray-200 hover:bg-slate-50"}`}
           >
-            <i className={`fa-solid ${icon} ${current === id ? (id === "off" ? "text-rose-500" : id === "on" ? "text-emerald-600" : "text-blue-600") : "text-gray-400"}`} />
+            <i className={`fa-solid ${icon} ${current === id ? (id === "off" ? "text-rose-600" : "text-ink") : "text-gray-400"}`} />
             <p className="text-xs font-bold text-gray-800 mt-1.5">{label}</p>
           </button>
         ))}
@@ -104,9 +167,11 @@ function AutoCard({ gpu }) {
   const sch = f.schedule;
   const setSch = (patch) => setF((x) => ({ ...x, schedule: { ...x.schedule, ...patch } }));
   const idle = parseInt(f.idleMinutes, 10);
+  const lead = parseInt(sch.leadMinutes ?? 20, 10);
+  const leadOk = lead >= 0 && lead <= 90;
   const dirty = f.autoStart !== gpu.autoStart || idle !== gpu.idleMinutes || JSON.stringify(sch) !== JSON.stringify({ ...gpu.schedule, days: [...(gpu.schedule?.days || [])] });
   return (
-    <Card title="Auto start & stop" className="col-span-12 lg:col-span-6" actions={<button type="button" className="btn-primary" disabled={!dirty || !(idle >= 1 && idle <= 240) || save.isPending} onClick={() => save.mutate({ autoStart: f.autoStart, idleMinutes: idle, schedule: { enabled: sch.enabled, days: sch.days, start: sch.start, end: sch.end, timezone: sch.timezone } })}>{save.isPending && <i className="fa-solid fa-circle-notch fa-spin" />}Save</button>}>
+    <Card title="Auto start & stop" className="col-span-12 lg:col-span-6" actions={<button type="button" className="btn-primary" disabled={!dirty || !(idle >= 1 && idle <= 240) || !leadOk || save.isPending} onClick={() => save.mutate({ autoStart: f.autoStart, idleMinutes: idle, schedule: { enabled: sch.enabled, days: sch.days, start: sch.start, end: sch.end, timezone: sch.timezone, rentAndDestroy: !!sch.rentAndDestroy, leadMinutes: lead } })}>{save.isPending && <i className="fa-solid fa-circle-notch fa-spin" />}Save</button>}>
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-4">
           <div><p className="text-xs font-bold text-gray-700">Start automatically on a request</p><p className="text-[11px] text-gray-400">A live try-on shows “Starting the GPU…” while it boots (about 3 min; a newly rented GPU about 15 min).</p></div>
@@ -132,6 +197,20 @@ function AutoCard({ gpu }) {
               <Field label="Closes"><input className="input" type="time" value={sch.end} onChange={(e) => setSch({ end: e.target.value })} /></Field>
               <Field label="Time zone"><input className="input" value={sch.timezone} onChange={(e) => setSch({ timezone: e.target.value })} /></Field>
             </div>
+            <div className="rounded-xl border border-line p-3.5 space-y-3">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <p className="text-xs font-bold text-gray-700">Rent at opening, destroy at closing</p>
+                  <p className="text-[11px] text-gray-400 leading-relaxed">Rents the GPUs (“GPUs max” above, your GPU tier) before the shop opens and destroys them after it closes, once no customer is streaming. Nothing is billed overnight. Needs the switch on Auto.</p>
+                </div>
+                <Toggle checked={!!sch.rentAndDestroy} onChange={(v) => setSch({ rentAndDestroy: v })} label="Rent and destroy" />
+              </div>
+              {sch.rentAndDestroy && (
+                <Field label="Rent early by (minutes)" hint="A new GPU needs about 15–20 minutes to set up, so 20 means it is ready when the shop opens." error={leadOk ? "" : "Between 0 and 90"}>
+                  <input className="input w-32" type="number" min="0" max="90" value={sch.leadMinutes ?? 20} onChange={(e) => setSch({ leadMinutes: e.target.value })} />
+                </Field>
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -140,14 +219,14 @@ function AutoCard({ gpu }) {
 }
 
 const STEPS = [
-  [2, "Best quality", "2 steps · about 22–28 FPS · WearAct default"],
-  [1, "Fastest", "1 step · about 35 FPS · softer detail, may flicker"],
+  [2, "Best quality", "2 steps · about 17–19 FPS"],
+  [1, "Fastest", "1 step + FP8 · about 20–25 FPS · recommended"],
 ];
 
 const VIA = [
   ["auto", "Auto", "WebRTC if the VPS relay is set up, else Cloudflare, else our server"],
   ["webrtc", "WebRTC", "H.264 video through the VPS relay: smoothest; falls back if it fails"],
-  ["relay", "Our server", "Always through Render: reliable, uses Render bandwidth"],
+  ["relay", "Our server", "Always through our VPS: reliable, uses its bandwidth"],
   ["tunnel", "Cloudflare only", "Direct and fastest, fails when Cloudflare blocks"],
 ];
 
@@ -166,18 +245,18 @@ function SpeedCard({ gpu }) {
       <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Generation steps">
         {STEPS.map(([n, label, hint]) => (
           <button key={n} type="button" role="radio" aria-checked={current === n} disabled={save.isPending} onClick={() => current !== n && save.mutate(n)}
-            className={`rounded-xl border px-3 py-3 text-left ${current === n ? "border-blue-300 bg-blue-50" : "border-gray-200 hover:bg-slate-50"}`}>
+            className={`rounded-xl border px-3 py-3 text-left ${current === n ? "border-ink ring-1 ring-ink bg-white" : "border-gray-200 hover:bg-slate-50"}`}>
             <p className="text-xs font-bold text-gray-800">{label}</p>
             <p className="text-[11px] text-gray-500 mt-0.5">{hint}</p>
           </button>
         ))}
       </div>
-      <p className="text-[11px] text-gray-400 mt-3">FPS figures are estimates for an RTX 5090. Try “Fastest” on a test session and compare before using it with customers.</p>
+      <p className="text-[11px] text-gray-400 mt-3">Measured on an RTX 5090 with Real-ESRGAN on every frame. The phone’s upload speed can lower it.</p>
       <p className="text-xs font-bold text-gray-700 mt-4 mb-2">Video route (phone ↔ GPU)</p>
       <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Video route">
         {VIA.map(([id, label, hint]) => (
           <button key={id} type="button" role="radio" aria-checked={via === id} disabled={saveVia.isPending} onClick={() => via !== id && saveVia.mutate(id)}
-            className={`rounded-xl border px-3 py-2 text-left ${via === id ? "border-blue-300 bg-blue-50" : "border-gray-200 hover:bg-slate-50"}`}>
+            className={`rounded-xl border px-3 py-2 text-left ${via === id ? "border-ink ring-1 ring-ink bg-white" : "border-gray-200 hover:bg-slate-50"}`}>
             <p className="text-xs font-bold text-gray-800">{label}</p>
             <p className="text-[10px] text-gray-500 mt-0.5">{hint}</p>
           </button>
@@ -187,26 +266,64 @@ function SpeedCard({ gpu }) {
   );
 }
 
+// GPU tiers: one click sets the auto-rent GPU model and price range. Only GPUs rented from then on follow it.
+const TIERS = [
+  { id: "low", name: "Low", price: "up to $0.30/h", text: "RTX 5090 at the lowest prices · 20–25 FPS · fewer offers, renting can take longer", gpuNames: ["RTX 5090"], min: 0, max: 0.3 },
+  { id: "medium", name: "Medium", price: "$0.40–0.50/h", text: "RTX 5090 · 20–25 FPS · usually available · recommended", gpuNames: ["RTX 5090"], min: 0.4, max: 0.5 },
+  { id: "high", name: "High", price: "$1.60–2.50/h", text: "H100 · faster, roughly 30+ FPS (estimate) · same picture quality", gpuNames: ["H100 SXM", "H100 PCIE", "H100 NVL"], min: 1.6, max: 2.5 },
+];
+const nameKey = (list) => [...(list || [])].map((n) => n.trim().toLowerCase()).sort().join(",");
+function tierOf(gpu) {
+  return TIERS.find((t) => nameKey(t.gpuNames) === nameKey(gpu.gpuNames) && Number(gpu.minPricePerHour || 0) === t.min && Number(gpu.maxPricePerHour) === t.max)?.id || "custom";
+}
+
 function AutoRentCard({ gpu, renting }) {
   const toast = useToast();
   const [f, setF] = useState(null);
-  const sig = JSON.stringify([gpu.autoRent, gpu.gpuNames, gpu.minPricePerHour, gpu.maxPricePerHour]);
+  const sig = JSON.stringify([gpu.autoRent, gpu.gpuNames, gpu.minPricePerHour, gpu.maxPricePerHour, gpu.fallbackMaxPrice]);
   useEffect(() => {
-    const [autoRent, gpuNames, minPricePerHour, maxPricePerHour] = JSON.parse(sig);
-    setF({ autoRent: !!autoRent, gpuNames: (gpuNames || []).join(", "), minPricePerHour: String(minPricePerHour ?? 0), maxPricePerHour: String(maxPricePerHour) });
+    const [autoRent, gpuNames, minPricePerHour, maxPricePerHour, fallbackMaxPrice] = JSON.parse(sig);
+    setF({ autoRent: !!autoRent, gpuNames: (gpuNames || []).join(", "), minPricePerHour: String(minPricePerHour ?? 0), maxPricePerHour: String(maxPricePerHour), fallbackMaxPrice: String(fallbackMaxPrice ?? 1) });
   }, [sig]);
   const save = useAction((body) => api("/admin/settings", { method: "PUT", body: { gpu: body } }), {
     invalidate: ["/admin/gpu/overview", "/admin/settings"],
     onSuccess: () => toast("Auto-rent saved"),
     onError: (err) => toast(err.message, "error"),
   });
+  const pick = useAction((t) => api("/admin/settings", { method: "PUT", body: { gpu: { gpuNames: t.gpuNames.join(", "), minPricePerHour: t.min, maxPricePerHour: t.max } } }), {
+    invalidate: ["/admin/gpu/overview", "/admin/settings"],
+    onSuccess: (_d, t) => toast(`${t.name} tier saved: new GPUs are ${t.id === "high" ? "H100" : "RTX 5090"}, ${t.price}`),
+    onError: (err) => toast(err.message, "error"),
+  });
   if (!f) return null;
+  const tier = tierOf(gpu);
   const lo = Number(f.minPricePerHour);
   const hi = Number(f.maxPricePerHour);
-  const valid = f.minPricePerHour !== "" && f.maxPricePerHour !== "" && lo >= 0 && hi >= 0.05 && lo <= hi;
+  const cap = Number(f.fallbackMaxPrice);
+  const valid = f.minPricePerHour !== "" && f.maxPricePerHour !== "" && lo >= 0 && hi >= 0.05 && lo <= hi && cap >= 0.1 && cap <= 5;
   return (
-    <Card title="Auto-rent a GPU" className="col-span-12 lg:col-span-6" actions={<button type="button" className="btn-primary" disabled={!valid || save.isPending} onClick={() => save.mutate({ autoRent: f.autoRent, gpuNames: f.gpuNames, minPricePerHour: lo, maxPricePerHour: hi })}>{save.isPending && <i className="fa-solid fa-circle-notch fa-spin" />}Save</button>}>
+    <Card title="Auto-rent a GPU" className="col-span-12 lg:col-span-6" actions={<button type="button" className="btn-primary" disabled={!valid || save.isPending} onClick={() => save.mutate({ autoRent: f.autoRent, gpuNames: f.gpuNames, minPricePerHour: lo, maxPricePerHour: hi, fallbackMaxPrice: cap })}>{save.isPending && <i className="fa-solid fa-circle-notch fa-spin" />}Save</button>}>
       <div className="space-y-4">
+        <div>
+          <div className="flex items-center justify-between gap-3 mb-2">
+            <p className="text-xs font-bold text-gray-700">GPU tier</p>
+            {tier === "custom" && <Badge tone="gray">Custom</Badge>}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2" role="radiogroup" aria-label="GPU tier">
+            {TIERS.map((t) => {
+              const on = tier === t.id;
+              return (
+                <button key={t.id} type="button" role="radio" aria-checked={on} disabled={pick.isPending} onClick={() => !on && pick.mutate(t)}
+                  className={`text-left rounded-xl border p-3 transition bg-white ${on ? "border-ink ring-1 ring-ink" : "border-line hover:border-line-strong"}`}>
+                  <div className="flex items-center justify-between"><span className="text-[13px] font-semibold text-ink">{t.name}</span>{on && <i className="fa-solid fa-circle-check text-ink text-xs" />}</div>
+                  <p className="text-[12px] font-medium text-ink-soft mt-0.5">{t.price}</p>
+                  <p className="text-[11px] text-ink-muted mt-1 leading-snug">{t.text}</p>
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-[11px] text-ink-faint mt-2">Applies to GPUs rented from now on (Add GPU and auto-rent). GPUs already in the pool keep running; delete them to switch. Editing the fields below makes it Custom.</p>
+        </div>
         <div className="flex items-center justify-between gap-4">
           <div>
             <p className="text-xs font-bold text-gray-700">Find and rent a GPU automatically</p>
@@ -218,8 +335,9 @@ function AutoRentCard({ gpu, renting }) {
           <Field label="GPU models" className="col-span-2 sm:col-span-3" hint="Comma separated, exactly as Vast.ai names them. Empty = any GPU that meets the rules."><input className="input" value={f.gpuNames} onChange={(e) => setF((x) => ({ ...x, gpuNames: e.target.value }))} placeholder="RTX 5090" /></Field>
           <Field label="Min $ / hour"><input className="input" type="number" step="0.01" min="0" value={f.minPricePerHour} onChange={(e) => setF((x) => ({ ...x, minPricePerHour: e.target.value }))} /></Field>
           <Field label="Max $ / hour"><input className="input" type="number" step="0.01" min="0.05" value={f.maxPricePerHour} onChange={(e) => setF((x) => ({ ...x, maxPricePerHour: e.target.value }))} /></Field>
+          <Field label="Best-available cap $/h" hint="Add GPU, when nothing matches"><input className="input" type="number" step="0.05" min="0.1" max="5" value={f.fallbackMaxPrice} onChange={(e) => setF((x) => ({ ...x, fallbackMaxPrice: e.target.value }))} /></Field>
         </div>
-        {!valid && <p className="text-[11px] text-rose-500">Min price must be 0 or more and not above the max price.</p>}
+        {!valid && <p className="text-[11px] text-rose-600">Min price must be 0 or more and not above the max price; the best-available cap must be between $0.10 and $5.</p>}
         {renting && <p className="text-[11px] text-blue-600"><i className="fa-solid fa-circle-notch fa-spin" /> Renting a GPU now…</p>}
       </div>
     </Card>
@@ -404,6 +522,12 @@ export default function Gpu() {
   const remove = useAction((s) => api(`/admin/gpu/servers/${s._id}`, { method: "DELETE", body: { confirm: s.vastId } }), {
     invalidate: inv, onSuccess: () => { toast("Instance destroyed on Vast.ai"); setDestroy(null); }, onError: (err) => toast(err.message, "error"),
   });
+  const addTop = useAction(() => api("/admin/gpu/add", { method: "POST", timeout: 90000 }), {
+    invalidate: inv,
+    onSuccess: (out) => toast(`${out.fallback ? "Best available GPU added" : "GPU added"}: ${out.server.gpuName} at ${usd(out.server.pricePerHour, 2)}/h. It sets itself up (about 10–20 min).`),
+    onError: (err) => toast(err.message, "error"),
+  });
+  const headerCanAdd = !!(query.data && query.data.configured && query.data.workerTokenSet && query.data.gpu.power !== "off" && !query.data.manager.renting);
   const doImport = useAction((body) => api("/admin/gpu/import", { method: "POST", body }), {
     invalidate: inv, onSuccess: () => { toast("GPU added. The setup starts by itself; watch its progress in the pool."); setImporting(false); setImp({ vastId: "", label: "" }); }, onError: (err) => toast(err.message, "error"),
   });
@@ -414,6 +538,7 @@ export default function Gpu() {
       actions={<>
         <button type="button" className="btn-light" onClick={() => refresh.mutate()} disabled={refresh.isPending}><i className={`fa-solid fa-rotate ${refresh.isPending ? "fa-spin" : ""}`} /> Sync with Vast.ai</button>
         <button type="button" className="btn-light" onClick={() => setImporting(true)}><i className="fa-solid fa-file-import" /> Import instance</button>
+        <button type="button" className="btn-primary" disabled={!headerCanAdd || addTop.isPending} onClick={() => addTop.mutate()}><i className={`fa-solid ${addTop.isPending ? "fa-circle-notch fa-spin" : "fa-plus"} text-[11px]`} /> Add GPU</button>
       </>}
     />
   );
@@ -434,14 +559,15 @@ export default function Gpu() {
     <>
       {header}
       <div className="space-y-4 mb-6">
-        {!d.configured && <Notice tone="rose" icon="fa-solid fa-key">VAST_API_KEY is not set on the server. Add it in Render → Environment. Never paste it in the app or on GitHub.</Notice>}
+        {!d.configured && <Notice tone="rose" icon="fa-solid fa-key">VAST_API_KEY is not set on the server. Add it to the server’s .env on the VPS, then run pm2 restart drape. Never paste it in the app or on GitHub.</Notice>}
         {!d.workerTokenSet && <Notice tone="amber" icon="fa-solid fa-shield-halved">WORKER_TOKEN is not set. Add a random 24+ character value on the server before renting a GPU. The server and the GPU worker use it to trust each other.</Notice>}
       </div>
       <div className="grid grid-cols-12 gap-6">
         <StatusHero data={d} />
         <PowerCard gpu={d.gpu} />
+        <PoolCard gpu={d.gpu} servers={d.servers} canRent={canRent} renting={d.manager.renting} />
 
-        <Card title="Server pool" className="col-span-12" actions={<span className="text-[11px] text-gray-400">If the first enabled server fails or goes offline, the next one takes over.</span>}>
+        <Card title="Server pool" subtitle="One customer per GPU. A GPU that fails or goes offline is replaced automatically." className="col-span-12">
           <Table
             rows={sorted}
             empty={<EmptyState icon="fa-solid fa-microchip" title="No GPU servers yet" text="Rent a GPU below, or import one you rented in the Vast.ai console." />}
@@ -461,10 +587,13 @@ export default function Gpu() {
               {
                 key: "state", label: "Status", render: (s) => (
                   <div>
-                    <Badge status={s.state}>{STATE_TEXT[s.state] || s.state}</Badge>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <Badge status={s.state}>{STATE_TEXT[s.state] || s.state}</Badge>
+                      {s.live && <Badge tone="dark">Customer live</Badge>}
+                    </div>
                     {s.state !== "ready" && s.state !== "off" && s.setupStage && (
                       <div className="mt-1.5 w-44" title={s.setupStage}>
-                        <div className="h-1.5 rounded-full bg-gray-100 overflow-hidden"><div className="h-full bg-blue-500 transition-all" style={{ width: `${Math.max(3, s.setupPercent)}%` }} /></div>
+                        <div className="h-1.5 rounded-full bg-gray-200 overflow-hidden"><div className="h-full bg-ink transition-all" style={{ width: `${Math.max(3, s.setupPercent)}%` }} /></div>
                         <p className={`text-[10px] mt-0.5 truncate ${s.setupStage.startsWith("Setup failed") ? "text-rose-500" : "text-blue-600"}`}>{s.setupStage.startsWith("Setup failed") ? s.setupStage : `${s.setupPercent}% · ${s.setupStage}`}</p>
                       </div>
                     )}
@@ -506,7 +635,7 @@ export default function Gpu() {
             <MiniStat label="Auto stop" value={`${d.gpu.idleMinutes} min idle`} icon="fa-solid fa-hourglass-half" tone="text-amber-500" />
             <MiniStat label="Auto start" value={d.gpu.autoStart ? "On request" : "Manual"} icon="fa-solid fa-bolt" tone="text-blue-500" />
             <MiniStat label="Schedule" value={d.gpu.schedule?.enabled ? `${d.gpu.schedule.start}–${d.gpu.schedule.end}` : "Off"} icon="fa-regular fa-calendar" tone="text-emerald-500" />
-            <MiniStat label="Busy now" value={num(d.manager.busy)} icon="fa-solid fa-spinner" tone="text-indigo-500" />
+            <MiniStat label="Customers live" value={num(d.servers.filter((x) => x.live).length)} icon="fa-solid fa-video" />
           </div>
         </Card>
 

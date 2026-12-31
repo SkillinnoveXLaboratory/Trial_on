@@ -8,6 +8,7 @@ import Users from "./pages/Users";
 import UserDetail from "./pages/UserDetail";
 import CreditRequests from "./pages/CreditRequests";
 import Transactions from "./pages/Transactions";
+import Payments from "./pages/Payments";
 import Products from "./pages/Products";
 import Jobs from "./pages/Jobs";
 import Gpu from "./pages/Gpu";
@@ -27,6 +28,7 @@ export default function App() {
         <Route path="users/:id" element={<UserDetail />} />
         <Route path="credit-requests" element={<CreditRequests />} />
         <Route path="transactions" element={<Transactions />} />
+        <Route path="payments" element={<Payments />} />
         <Route path="products" element={<Products />} />
         <Route path="jobs" element={<Jobs />} />
         <Route path="gpu" element={<Gpu />} />

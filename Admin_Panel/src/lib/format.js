@@ -29,6 +29,8 @@ export const TX_LABEL = {
   welcome: "Welcome credits",
   tryon_photo: "Photo try-on (old)",
   tryon_video: "Live try-on",
+  tryon_live: "Live try-on",
+  purchase: "Bought online",
   refund: "Refund",
 };
 export const ROLE_LABEL = { org: "Organisation", admin: "Admin", super_admin: "Super Admin" };

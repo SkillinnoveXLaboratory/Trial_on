@@ -134,7 +134,7 @@ export default function Products() {
                 <div key={p._id} className={`border border-gray-100 rounded-xl overflow-hidden flex flex-col ${p.status !== "active" ? "opacity-60" : ""}`}>
                   <div className="relative">
                     <Thumb src={p.image} alt={p.name} className="w-full aspect-[4/5] rounded-none" />
-                    {p.tag && <span className="absolute top-2 left-2 bg-[#1e1f29] text-[#c8f169] text-[10px] font-bold px-2 py-0.5 rounded-full">{p.tag}</span>}
+                    {p.tag && <span className="absolute top-2 left-2 bg-ink text-white text-[11px] font-medium px-2 py-0.5 rounded-md">{p.tag}</span>}
                   </div>
                   <div className="p-3 flex-1 flex flex-col gap-1">
                     <p className="text-xs font-bold text-gray-800 truncate" title={p.name}>{p.name}</p>

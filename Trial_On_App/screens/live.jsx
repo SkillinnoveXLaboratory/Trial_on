@@ -88,7 +88,7 @@ export function LiveCamera({ garment, token, isOrg, unlimited, back, notify, onE
         {error ? <CircleAlert size={30} color={colors.red} /> : <ActivityIndicator color="#fff" size="large" />}
         <T w={800} size={18} color="#fff" style={{ textAlign: 'center' }}>{error ? 'Could not start the live try-on' : 'Opening live try-on…'}</T>
         <T size={13} color="rgba(255,255,255,0.6)" style={{ textAlign: 'center' }}>
-          {error || (!isOrg ? 'Free guest try-on' : unlimited ? 'Unlimited plan · no credits used' : costs ? `Uses ${costs.video} credits when the stream starts` : 'Uses credits when the stream starts')}
+          {error || (!isOrg ? 'Free guest try-on' : unlimited ? 'Unlimited plan · no credits used' : costs?.livePerHour ? `${costs.livePerHour} credits per hour, charged by the minute` : costs ? `Uses ${costs.video} credits when the stream starts` : 'Uses credits when the stream starts')}
         </T>
         {error ? <Btn title="Try again" kind="light" onPress={() => setAttempt(a => a + 1)} style={{ alignSelf: 'stretch' }} /> : null}
       </View>

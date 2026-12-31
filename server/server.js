@@ -261,13 +261,29 @@ const transactionSchema = new Schema({
   org: ref('User', { required: true, index: true }),
   delta: { type: Number, required: true },
   balanceAfter: { type: Number, required: true },
-  kind: { type: String, enum: ['topup', 'adjust', 'welcome', 'tryon_photo', 'tryon_video', 'tryon_live', 'refund'], required: true, index: true },
+  kind: { type: String, enum: ['topup', 'adjust', 'welcome', 'purchase', 'tryon_photo', 'tryon_video', 'tryon_live', 'refund'], required: true, index: true },
   ref: { type: String, default: '' },
   by: ref('User'),
   note: { type: String, maxlength: 300, default: '' },
 }, { timestamps: true })
 transactionSchema.index({ createdAt: -1 })
 const Transaction = model('Transaction', transactionSchema)
+
+/* ---------- credit purchases (Cashfree) ---------- */
+const paymentSchema = new Schema({
+  org: ref('User', { required: true, index: true }),
+  orderId: { type: String, required: true, unique: true }, // our id, sent to Cashfree as order_id
+  amount: { type: Number, required: true }, // rupees
+  credits: { type: Number, required: true },
+  status: { type: String, enum: ['created', 'paid', 'failed', 'expired'], default: 'created', index: true },
+  mode: { type: String, enum: ['sandbox', 'production'], default: 'sandbox' },
+  credited: { type: Boolean, default: false },
+  cfOrderId: { type: String, default: '' },
+  paidAt: Date,
+  error: { type: String, default: '' },
+}, { timestamps: true })
+paymentSchema.index({ createdAt: -1 })
+const Payment = model('Payment', paymentSchema)
 
 /* ---------- try-on jobs ---------- */
 const jobSchema = new Schema({
@@ -277,7 +293,8 @@ const jobSchema = new Schema({
   product: ref('Product'),
   productName: { type: String, default: '' },
   status: { type: String, enum: ['queued', 'starting_gpu', 'processing', 'done', 'failed'], default: 'queued', index: true },
-  cost: { type: Number, default: 0 },
+  cost: { type: Number, default: 0 }, // credits charged so far (live: grows each minute)
+  ratePerHour: { type: Number, default: 0 }, // live: credits per hour, charged per started minute (0 = flat `cost`)
   refunded: { type: Boolean, default: false },
   attempts: { type: Number, default: 0 },
   provider: { type: String, default: '' },
@@ -367,6 +384,15 @@ const settingsSchema = new Schema({
   guestEnabled: { type: Boolean, default: true },
   maxVideoSeconds: { type: Number, default: 6, min: 2, max: 15 },
   liveMinutes: { type: Number, default: 5, min: 1, max: 60 }, // length of one paid live try-on session
+  liveCreditsPerHour: { type: Number, default: 100, min: 0, max: 100000 }, // live try-on price, charged per started minute (0 = flat creditCostVideo)
+  // Shops buy credits with Cashfree (1 credit = Rs 1). The secret key is stored encrypted and never sent back.
+  payments: {
+    enabled: { type: Boolean, default: false },
+    mode: { type: String, enum: ['sandbox', 'production'], default: 'sandbox' },
+    appId: { type: String, default: '' },
+    secretEnc: { type: String, default: '' },
+    packs: { type: [Number], default: [500, 2000, 5000, 10000] },
+  },
   gpu: {
     power: { type: String, enum: ['auto', 'on', 'off'], default: 'auto' }, // master switch
     autoStart: { type: Boolean, default: true },
@@ -377,10 +403,16 @@ const settingsSchema = new Schema({
       start: { type: String, default: '10:00' },
       end: { type: String, default: '21:00' },
       timezone: { type: String, default: 'Asia/Kolkata' },
+      rentAndDestroy: { type: Boolean, default: false }, // rent the GPUs before the start, destroy them after the end
+      leadMinutes: { type: Number, default: 20, min: 0, max: 90 }, // how early to rent, so they are ready at the start
     },
     // Auto-rent: when no GPU in the pool can start, rent the cheapest offer that matches these rules.
     // Defaults = the tested live setup (1x RTX 5090, 32 GB VRAM, 31 GB RAM: about 22-28 FPS at 480p).
     autoRent: { type: Boolean, default: true },
+    // GPU pool: one live customer per GPU. "Always on" keeps poolSize GPUs running; Auto grows with the customers
+    // waiting, up to poolSize. "Add GPU" in the Admin Panel raises it by one and rents a GPU straight away.
+    poolSize: { type: Number, default: 1, min: 1, max: 10 },
+    fallbackMaxPrice: { type: Number, default: 1, min: 0.1, max: 5 }, // "Add GPU" when nothing matches the rules: best GPU up to this price
     gpuNames: { type: [String], default: ['RTX 5090'] }, // empty = any GPU that meets the memory rules
     minPricePerHour: { type: Number, default: 0.2 },
     maxPricePerHour: { type: Number, default: 0.5 },
@@ -461,6 +493,43 @@ async function migrateSettings() {
     },
   })
   clearSettingsCache()
+  return true
+}
+
+/* ---------- live try-on billing: credits per hour, charged per started minute ---------- */
+const liveDue = (minutes, rate) => Math.ceil((minutes * rate) / 60)
+const LIVE_PING_GRACE_MS = 45_000
+// Charges a running live session up to now (or its last ping / its end). Returns false when the credits ran out
+// (the session is then ended). Safe to call often and from several places: the charge is claimed atomically.
+async function billLive(job, { minutes: sessionMinutes } = {}) {
+  if (!job.org || !job.ratePerHour || !job.startedAt) return true
+  const start = new Date(job.startedAt).getTime()
+  const caps = [Date.now()]
+  if (sessionMinutes) caps.push(start + sessionMinutes * 60_000)
+  if (job.lastPingAt) caps.push(new Date(job.lastPingAt).getTime() + LIVE_PING_GRACE_MS)
+  const minutes = Math.max(1, Math.ceil((Math.min(...caps) - start) / 60_000))
+  const target = liveDue(minutes, job.ratePerHour)
+  const charged = job.cost || 0
+  if (target <= charged) return true
+  const due = target - charged
+  const claim = await Job.updateOne({ _id: job._id, cost: charged }, { $set: { cost: target } })
+  if (!claim.modifiedCount) return true // another request charged this minute
+  job.cost = target
+  const user = await User.findOneAndUpdate({ _id: job.org, credits: { $gte: due } }, { $inc: { credits: -due } }, { new: true, projection: { credits: 1 } })
+  if (!user) {
+    await Job.updateOne({ _id: job._id }, { $set: { cost: charged, status: 'done', finishedAt: new Date(), error: 'Your credits ran out', ms: Date.now() - start } })
+    job.cost = charged
+    job.status = 'done'
+    job.error = 'Your credits ran out'
+    return false
+  }
+  // one history line per session, updated as the minutes add up
+  await Transaction.findOneAndUpdate(
+    { org: job.org, kind: 'tryon_live', ref: String(job._id) },
+    { $inc: { delta: -due }, $set: { balanceAfter: user.credits, note: `${minutes} min live try-on` } },
+    { upsert: true },
+  )
+  job.balance = user.credits
   return true
 }
 
@@ -709,6 +778,10 @@ class VastClient {
     return p
   }
 
+  async currentUser() {
+    return this.request('GET', '/api/v0/users/current/')
+  }
+
   async searchOffers(query) {
     const j = await this.request('POST', '/api/v0/bundles', query)
     const offers = j.offers
@@ -803,11 +876,24 @@ function autoRentQuery(g) {
 }
 function autoRentCandidates(raw, g, badMachines = new Set()) {
   const names = (g.gpuNames || []).map(n => n.toLowerCase())
+  const preferred = (g.preferNames || []).map(n => n.toLowerCase())
+  const pref = o => (preferred.some(n => o.gpuName.toLowerCase() === n) ? 0 : 1)
   return normaliseOffers(raw, g)
     .filter(o => o.pricePerHour >= (g.minPricePerHour || 0))
     .filter(o => o.machineId == null || !badMachines.has(Number(o.machineId)))
     .filter(o => !names.length || names.some(n => o.gpuName.toLowerCase() === n))
-    .sort((a, b) => a.pricePerHour - b.pricePerHour || b.reliability - a.reliability)
+    .sort(g.bestFirst
+      ? (a, b) => pref(a) - pref(b) || b.dlperf - a.dlperf || a.pricePerHour - b.pricePerHour // fallback: your GPU model, else the fastest
+      : (a, b) => a.pricePerHour - b.pricePerHour || b.reliability - a.reliability)
+}
+
+// Rules for "Add GPU" when no offer matches the saved ones: any WearAct-capable GPU (same memory, reliability and
+// country rules) up to the fallback price cap, your GPU model first, then the fastest.
+function fallbackRules(g) {
+  return {
+    ...g, gpuNames: [], preferNames: g.gpuNames || [], bestFirst: true, minPricePerHour: 0,
+    maxPricePerHour: Math.max(g.maxPricePerHour || 0, g.fallbackMaxPrice || 1),
+  }
 }
 
 const countryOf = loc => {
@@ -1251,6 +1337,14 @@ async function stopServer(srv, why = 'manual') {
   console.log(`[gpu] stop #${srv.vastId} (${why})`)
 }
 
+// Destroy a GPU on purpose (rent-and-destroy schedule): not a failure, so its machine is not skipped later.
+async function destroyServer(s, why) {
+  try { await vast().destroy(s.vastId) } catch (e) { if (e.status !== 404) throw e }
+  Object.assign(s, { lastStatus: 'destroyed', intendedStatus: '', healthy: false, liveUrl: '', statusMsg: why })
+  await GpuServer.updateOne({ _id: s._id }, { lastStatus: 'destroyed', intendedStatus: '', healthy: false, liveUrl: '', statusMsg: why })
+  console.log(`[gpu] destroyed #${s.vastId} (${why})`)
+}
+
 // An auto-rented server that failed is not worth keeping (its disk still costs money): destroy it.
 async function retire(s, reason) {
   try { await vast().destroy(s.vastId) } catch (e) { if (e.status !== 404) { state.lastError = e.message; return false } }
@@ -1292,8 +1386,9 @@ async function autoRent(g, why = 'no GPU could start') {
   }
 }
 
-// Make sure one enabled server is ready or starting; fail over to the next on errors, rent one if none can start.
-async function ensureOne(servers, why, g) {
+// Make sure `want` enabled servers are ready, busy or starting; fail over to the next on errors, rent one more
+// (one a tick) when the stopped ones cannot cover it.
+async function ensurePool(servers, why, g, want = 1) {
   let pool = servers
     .filter(s => s.enabled && s.lastStatus !== 'destroyed')
     .sort((a, b) => a.priority - b.priority || a.pricePerHour - b.pricePerHour)
@@ -1321,14 +1416,17 @@ async function ensureOne(servers, why, g) {
     }
   }
   pool = pool.filter(s => s.lastStatus !== 'destroyed')
-  if (state.renting || pool.some(s => ['ready', 'busy', 'starting'].includes(serverState(s)))) return
+  const up = s => ['ready', 'busy', 'starting'].includes(serverState(s))
+  let need = want - pool.filter(up).length
+  if (state.renting || need <= 0) return
 
   const recentFail = s => (s.failures || 0) >= 2 && s.lastStartAt && Date.now() - new Date(s.lastStartAt).getTime() < 30 * 60_000
-  const candidates = [...pool.filter(s => !recentFail(s)), ...pool.filter(recentFail)]
+  const idle = pool.filter(s => !up(s))
+  const candidates = [...idle.filter(s => !recentFail(s)), ...idle.filter(recentFail)]
   for (const s of candidates) {
     try {
       await startServer(s, why)
-      return
+      if (--need <= 0) return
     } catch (e) {
       s.failures = (s.failures || 0) + 1
       s.statusMsg = e.message.slice(0, 300)
@@ -1367,11 +1465,34 @@ async function workerPush(vastId, token, body = {}) {
   return { stop_after_seconds: srv.intendedStatus === 'stopped' ? 60 : (state.stopAfter || 900), steps }
 }
 
-// A ready server for a live session (healthy worker with a public tunnel).
-async function liveServer() {
+// GPUs streaming a live try-on now (started session whose page pinged in the last minute).
+async function liveBusyIds() {
+  const ids = await Job.distinct('gpuServer', { kind: 'live', status: 'processing', gpuServer: { $ne: null }, lastPingAt: { $gte: new Date(Date.now() - LIVE_PING_MS) } })
+  return new Set(ids.map(String))
+}
+
+// The GPU for a live session: one healthy GPU per customer.
+//  - a started session stays on its own GPU (reconnects, the WebRTC offer, the relay); if that GPU went away it
+//    moves to a free one
+//  - a waiting session gets a free GPU, first come first served
+// Without a job: any free GPU (status checks).
+async function liveServer(job = null) {
   // reachable through its Cloudflare link (liveUrl) or through our relay (public IP + port)
-  const servers = await GpuServer.find({ enabled: true, lastStatus: 'running', healthy: true }).sort({ priority: 1 }).lean()
-  return servers.find(s => s.liveUrl || (s.publicIp && s.workerPort)) || null
+  const servers = (await GpuServer.find({ enabled: true, lastStatus: 'running', healthy: true }).sort({ priority: 1, createdAt: 1 }).lean())
+    .filter(s => s.liveUrl || (s.publicIp && s.workerPort))
+  if (job?.gpuServer) {
+    const own = servers.find(s => String(s._id) === String(job.gpuServer))
+    if (own) return own
+  }
+  const busy = await liveBusyIds()
+  const free = servers.filter(s => !busy.has(String(s._id)) && !state.busy.has(String(s._id)))
+  if (!job || job.status === 'processing') {
+    const pick = free[0] || null
+    if (pick && job) await Job.updateOne({ _id: job._id }, { gpuServer: pick._id })
+    return pick
+  }
+  const earlier = await Job.countDocuments({ kind: 'live', status: 'queued', lastPingAt: { $gte: new Date(Date.now() - LIVE_PING_MS) }, createdAt: { $lt: job.createdAt } })
+  return free[earlier] || null
 }
 
 // Live customers waiting for, or streaming on, a GPU (their page pinged in the last minute).
@@ -1469,7 +1590,9 @@ async function tick() {
       servers = await refresh(settings)
     }
 
-    const schedOn = inSchedule(g.schedule)
+    const lead = g.schedule?.rentAndDestroy ? (g.schedule.leadMinutes ?? 20) : 0
+    // rent-and-destroy: switch on `lead` minutes early, so the GPUs are set up when the shop opens
+    const schedOn = inSchedule(g.schedule) || (lead > 0 && inSchedule(g.schedule, new Date(Date.now() + lead * 60_000)))
     const idleFor = Date.now() - state.lastActivity
     const idleLimit = g.idleMinutes * 60_000
     const demand = pending.length > 0 || !!live || Date.now() - state.wakeAt < WAKE_HOLD_MS
@@ -1488,7 +1611,21 @@ async function tick() {
       for (const job of pending) await failJob(job, 'Live try-on is switched off right now.')
       pending = []
     } else if (shouldStart) {
-      await ensureOne(servers, forcedOn ? (g.power === 'on' ? 'switched on' : 'working hours') : 'customer request', g)
+      const poolSize = Math.max(1, Math.min(10, g.poolSize || 1))
+      const liveCount = await Job.countDocuments({ kind: 'live', status: { $in: ['queued', 'processing'] }, lastPingAt: { $gte: new Date(Date.now() - LIVE_PING_MS) } })
+      // Always on / shop hours: the whole pool. Auto: one GPU per customer waiting or streaming, up to the pool size.
+      const want = forcedOn ? poolSize : Math.min(poolSize, Math.max(1, liveCount + pending.length))
+      await ensurePool(servers, forcedOn ? (g.power === 'on' ? 'switched on' : 'working hours') : 'customer request', g, want)
+      // pool size lowered: stop the idle GPUs above it, last in the order first
+      const busyLive = await liveBusyIds()
+      const upList = servers.filter(s => s.enabled && ['ready', 'busy', 'starting'].includes(serverState(s)))
+        .sort((a, b) => b.priority - a.priority || new Date(b.createdAt) - new Date(a.createdAt))
+      let extra = upList.length - poolSize
+      for (const s of upList) {
+        if (extra <= 0) break
+        if (serverState(s) !== 'ready' || busyLive.has(String(s._id)) || state.busy.has(String(s._id))) continue
+        try { await stopServer(s, `pool size ${poolSize}`); extra-- } catch (e) { state.lastError = e.message }
+      }
     }
 
     // dispatch waiting jobs to free ready servers
@@ -1501,9 +1638,24 @@ async function tick() {
       }
     }
 
-    // idle stop
+    // live sessions: charge the minutes used (also for pages that closed without saying goodbye)
+    const running = await Job.find({ kind: 'live', status: 'processing', ratePerHour: { $gt: 0 } })
+    for (const j of running) await billLive(j, { minutes: settings.liveMinutes }).catch(e => console.error('[live] billing', e.message))
+
+    // idle stop. Rent-and-destroy schedule: after the shop hours, auto-rented GPUs are destroyed instead of stopped
+    // (a stopped Vast GPU is usually taken by someone else, so the next start would rent a new one anyway).
+    const destroyIdle = g.power === 'auto' && g.schedule?.enabled && g.schedule?.rentAndDestroy && !schedOn
+    if (!shouldKeep && destroyIdle) {
+      const busyLive = await liveBusyIds()
+      for (const s of servers) {
+        const st = serverState(s)
+        if (!s.auto || st === 'destroyed' || state.busy.has(String(s._id)) || busyLive.has(String(s._id))) continue
+        await destroyServer(s, 'shop hours ended').catch(e => { state.lastError = e.message })
+      }
+    }
     if (!shouldKeep) {
       for (const s of servers) {
+        if (destroyIdle && s.auto) continue
         const st = serverState(s)
         // A GPU still in its first setup (never healthy) is left to finish: stopping it mid-install wastes it.
         const firstBoot = g.power !== 'off' && st === 'starting' && !s.lastHealthyAt
@@ -1539,13 +1691,20 @@ async function publicStatus() {
   const settings = await getSettings()
   const servers = await GpuServer.find({ enabled: true, lastStatus: { $ne: 'destroyed' } }).lean()
   const queue = await Job.countDocuments({ kind: 'video', status: { $in: ['queued', 'starting_gpu', 'processing'] } })
+    + await Job.countDocuments({ kind: 'live', status: 'queued', lastPingAt: { $gte: new Date(Date.now() - LIVE_PING_MS) } }) // live customers waiting for a GPU
   const canRent = settings.gpu.autoRent && vastConfigured()
   if ((!servers.length && !canRent) || !vastConfigured()) return { state: 'unavailable', queue }
   if (settings.gpu.power === 'off') return { state: 'switched_off', queue }
   if (state.renting) return { state: 'starting', queue, etaSeconds: NEW_BOOT_ETA_S }
   const states = servers.map(serverState)
-  if (states.includes('ready')) return { state: 'ready', queue, etaSeconds: 0 }
-  if (states.includes('busy')) return { state: 'busy', queue, etaSeconds: 40 * Math.max(1, queue) }
+  const live = await liveBusyIds()
+  const free = servers.filter(s => serverState(s) === 'ready' && !live.has(String(s._id)))
+  if (free.length) return { state: 'ready', queue, etaSeconds: 0, free: free.length }
+  if (states.includes('ready') || states.includes('busy')) { // every GPU has a customer: about when the next one frees up
+    const running = await Job.find({ kind: 'live', status: 'processing', startedAt: { $ne: null } }).select('startedAt').lean()
+    const left = running.map(j => new Date(j.startedAt).getTime() + settings.liveMinutes * 60_000 - Date.now()).filter(ms => ms > 0)
+    return { state: 'busy', queue, etaSeconds: left.length ? Math.max(20, Math.round(Math.min(...left) / 1000)) : 40 * Math.max(1, queue) }
+  }
   if (states.includes('starting')) {
     const starting = servers.filter(s => serverState(s) === 'starting')
       .map(s => ({ at: new Date(s.lastStartAt || Date.now()).getTime(), eta: s.lastHealthyAt ? BOOT_ETA_S : NEW_BOOT_ETA_S }))
@@ -1792,7 +1951,8 @@ creditRoutes.get('/', async (req, res) => {
   res.json({
     balance: req.user.credits,
     unlimited: !!req.user.unlimitedCredits,
-    costs: { video: s.creditCostVideo },
+    costs: { video: s.creditCostVideo, livePerHour: s.liveCreditsPerHour || 0, livePerMinute: s.liveCreditsPerHour ? +(s.liveCreditsPerHour / 60).toFixed(2) : 0 },
+    payments: { enabled: paymentsReady(s), packs: s.payments?.packs || [] },
     pendingRequests: pending,
     transactions,
   })
@@ -2028,9 +2188,14 @@ liveRoutes.post('/live', optionalUser, rateLimit({ windowMs: 60_000, max: 6, key
   const product = await productFor(req, req.body?.productId)
 
   const guest = req.user ? '' : guestId(req)
-  const cost = req.user && !req.user.unlimitedCredits ? s.creditCostVideo : 0
-  if (req.user && (req.user.credits || 0) < cost) {
-    throw httpError(402, `Not enough credits. A live try-on needs ${cost} credit${cost > 1 ? 's' : ''}. Request more from Credits.`, 'INSUFFICIENT_CREDITS')
+  const charged = req.user && !req.user.unlimitedCredits
+  const rate = charged ? s.liveCreditsPerHour || 0 : 0
+  const cost = charged && !rate ? s.creditCostVideo : 0
+  const need = rate ? liveDue(1, rate) : cost
+  if (req.user && (req.user.credits || 0) < need) {
+    throw httpError(402, rate
+      ? `Not enough credits. Live try-on costs ${rate} credits per hour (${need} for the first minute). Buy credits in the app.`
+      : `Not enough credits. A live try-on needs ${cost} credit${cost > 1 ? 's' : ''}. Request more from Credits.`, 'INSUFFICIENT_CREDITS')
   }
   if (!req.user) {
     if (s.guestDailyLimit <= 0) throw httpError(403, 'Guest try-on is turned off. Please sign in with your organisation.', 'GUEST_DISABLED')
@@ -2040,11 +2205,11 @@ liveRoutes.post('/live', optionalUser, rateLimit({ windowMs: 60_000, max: 6, key
   const key = crypto.randomBytes(24).toString('base64url')
   const job = await Job.create({
     org: req.user?._id || null, guestId: guest, kind: 'live', product: product._id, productName: product.name,
-    status: 'queued', cost, liveKeyHash: sha(key), lastPingAt: new Date(),
+    status: 'queued', cost, ratePerHour: rate, liveKeyHash: sha(key), lastPingAt: new Date(),
   })
   wake()
   res.status(201).json({
-    session: { id: job._id, key, path: `/live#s=${job._id}&k=${key}`, minutes: s.liveMinutes, cost },
+    session: { id: job._id, key, path: `/live#s=${job._id}&k=${key}`, minutes: s.liveMinutes, cost, ratePerHour: rate },
     gpu: status,
   })
 })
@@ -2056,8 +2221,9 @@ liveRoutes.get('/live/:id', async (req, res) => {
     job.lastPingAt = new Date()
     await Job.updateOne({ _id: job._id }, { lastPingAt: job.lastPingAt })
     touch()
+    if (job.status === 'processing') await billLive(job, { minutes: s.liveMinutes })
   }
-  const server = job.status === 'queued' ? await liveServer() : null
+  const server = job.status === 'queued' ? await liveServer(job) : null
   res.set('Cache-Control', 'no-store')
   res.json({
     status: job.status,
@@ -2068,6 +2234,8 @@ liveRoutes.get('/live/:id', async (req, res) => {
     endsAt: job.startedAt ? endsAt(job, s.liveMinutes) : null,
     secondsLeft: job.startedAt ? Math.max(0, Math.round((endsAt(job, s.liveMinutes) - Date.now()) / 1000)) : null,
     error: job.error || '',
+    ...(job.ratePerHour ? { charged: job.cost || 0, ratePerHour: job.ratePerHour } : {}),
+    ...(job.balance !== undefined ? { balance: job.balance } : {}),
   })
 })
 
@@ -2114,17 +2282,26 @@ liveRoutes.post('/live/:id/start', rateLimit({ windowMs: 60_000, max: 10, key: r
   if (job.status === 'processing' && endsAt(job, s.liveMinutes) <= new Date()) throw httpError(410, 'This live try-on has ended. Start a new one from the app.', 'LIVE_ENDED')
   if (!['queued', 'processing'].includes(job.status)) throw httpError(410, 'This live try-on has ended. Start a new one from the app.', 'LIVE_ENDED')
   if (!job.product) throw httpError(404, 'This garment was deleted.')
-  const server = await liveServer()
-  if (!server) throw httpError(409, 'The GPU is still starting. Please wait a moment.', 'GPU_NOT_READY')
+  const server = await liveServer(job)
+  if (!server) throw httpError(409, 'All GPUs are busy or starting. Please wait a moment.', 'GPU_NOT_READY')
 
   let balance
   let guest
-  if (job.status === 'queued') { // first start: charge once (a reconnect within the session is free)
-    if (job.org) balance = (await debitCredits(job.org, job.cost, 'tryon_live', String(job._id))).balance
-    else guest = await useGuestQuota(job.guestId, s.guestDailyLimit)
-    const claimed = await Job.updateOne({ _id: job._id, status: 'queued' }, { status: 'processing', startedAt: new Date(), gpuServer: server._id, lastPingAt: new Date() })
+  if (job.status === 'queued') { // first start: flat price charged once, or the first minute (a reconnect is free)
+    if (job.org && !job.ratePerHour) balance = (await debitCredits(job.org, job.cost, 'tryon_live', String(job._id))).balance
+    if (job.org && job.ratePerHour) {
+      const fresh = await User.findById(job.org).select('credits').lean()
+      if ((fresh?.credits || 0) < liveDue(1, job.ratePerHour)) throw httpError(402, 'Not enough credits for live try-on. Buy credits in the app.', 'INSUFFICIENT_CREDITS')
+    }
+    if (!job.org) guest = await useGuestQuota(job.guestId, s.guestDailyLimit)
+    const now = new Date()
+    const claimed = await Job.updateOne({ _id: job._id, status: 'queued' }, { status: 'processing', startedAt: now, gpuServer: server._id, lastPingAt: now })
     if (!claimed.modifiedCount) throw httpError(409, 'This session was started on another screen.')
-    job.startedAt = new Date()
+    Object.assign(job, { startedAt: now, lastPingAt: now, status: 'processing' })
+    if (job.ratePerHour) {
+      if (!(await billLive(job, { minutes: s.liveMinutes }))) throw httpError(402, 'Your credits ran out. Buy credits in the app.', 'INSUFFICIENT_CREDITS')
+      balance = job.balance
+    }
   }
   touch()
   const end = endsAt(job, s.liveMinutes)
@@ -2163,7 +2340,7 @@ liveRoutes.post('/live/:id/rtc', rateLimit({ windowMs: 60_000, max: 12, key: req
   if (end <= new Date()) throw httpError(410, 'This live try-on has ended. Start a new one from the app.', 'LIVE_ENDED')
   const sdp = String(req.body?.sdp || '')
   if (req.body?.type !== 'offer' || sdp.length < 50 || sdp.length > 20000) throw httpError(400, 'Bad offer')
-  const server = await liveServer()
+  const server = await liveServer(job)
   if (!server?.publicIp || !server?.workerPort) throw httpError(409, 'The GPU is still starting. Please wait a moment.', 'GPU_NOT_READY')
   touch()
   let answer
@@ -2181,6 +2358,7 @@ liveRoutes.post('/live/:id/rtc', rateLimit({ windowMs: 60_000, max: 12, key: req
 
 liveRoutes.post('/live/:id/end', async (req, res) => {
   const job = await session(req)
+  if (job.status === 'processing' && job.ratePerHour) await billLive(job, { minutes: (await getSettings()).liveMinutes })
   if (job.status === 'processing') {
     await Job.updateOne({ _id: job._id, status: 'processing' }, { status: 'done', finishedAt: new Date(), ms: Date.now() - new Date(job.startedAt).getTime() })
   } else if (job.status === 'queued') {
@@ -2188,6 +2366,185 @@ liveRoutes.post('/live/:id/end', async (req, res) => {
   }
   res.json({ ok: true })
 })
+
+/* ====================================================================================================
+ * Payments: shops buy credits with Cashfree (1 credit = Rs 1)
+ *  1. POST /api/payments/orders  (app) creates a Cashfree order for one of the packs, returns a checkout link
+ *  2. /pay#s=<session>           runs Cashfree's checkout (UPI, cards, net banking)
+ *  3. /pay/done, the webhook and GET /api/payments/orders/:id all ask Cashfree for the order; a PAID order adds
+ *     its credits once (claimed atomically).
+ * ==================================================================================================== */
+
+// AES-256-GCM for keys stored in the database, keyed from JWT_SECRET (rotating it means entering the key again).
+const sealKey = () => crypto.createHash('sha256').update(`drape-settings:${config.jwtSecret}`).digest()
+function seal(text) {
+  const iv = crypto.randomBytes(12)
+  const c = crypto.createCipheriv('aes-256-gcm', sealKey(), iv)
+  const enc = Buffer.concat([c.update(String(text), 'utf8'), c.final()])
+  return ['v1', iv.toString('base64url'), c.getAuthTag().toString('base64url'), enc.toString('base64url')].join('.')
+}
+function unseal(blob) {
+  try {
+    const [v, iv, tag, enc] = String(blob).split('.')
+    if (v !== 'v1') return ''
+    const d = crypto.createDecipheriv('aes-256-gcm', sealKey(), Buffer.from(iv, 'base64url'))
+    d.setAuthTag(Buffer.from(tag, 'base64url'))
+    return Buffer.concat([d.update(Buffer.from(enc, 'base64url')), d.final()]).toString('utf8')
+  } catch { return '' }
+}
+
+const paymentsReady = s => !!(s.payments?.enabled && s.payments.appId && s.payments.secretEnc)
+const CF_BASE = { sandbox: 'https://sandbox.cashfree.com/pg', production: 'https://api.cashfree.com/pg' }
+let cashfreeFetch = (...a) => fetch(...a)
+function setCashfreeFetch(fn) { cashfreeFetch = fn || ((...a) => fetch(...a)) } // tests only
+
+async function cashfree(s, method, path, body) {
+  const pay = s.payments || {}
+  const secret = unseal(pay.secretEnc || '')
+  if (!pay.appId || !secret) throw httpError(503, 'Payments are not set up yet.', 'PAYMENTS_OFF')
+  let r
+  try {
+    r = await cashfreeFetch(`${CF_BASE[pay.mode] || CF_BASE.sandbox}${path}`, {
+      method,
+      headers: { 'x-client-id': pay.appId, 'x-client-secret': secret, 'x-api-version': '2023-08-01', Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(20_000),
+    })
+  } catch {
+    throw httpError(502, 'Could not reach Cashfree. Please try again.', 'CASHFREE_DOWN')
+  }
+  const j = await r.json().catch(() => ({}))
+  if (!r.ok) {
+    console.error('[cashfree]', method, path.split('?')[0], r.status, j.message || '')
+    throw Object.assign(httpError(r.status === 401 ? 502 : r.status === 404 ? 404 : 502, r.status === 401 ? 'Cashfree keys are wrong (check the App ID, secret key and mode).' : `Cashfree: ${j.message || `HTTP ${r.status}`}`, 'CASHFREE_ERROR'), { cfStatus: r.status })
+  }
+  return j
+}
+
+// Ask Cashfree for the order; a paid one adds its credits exactly once.
+async function verifyPayment(pay) {
+  if (pay.credited || pay.status === 'expired') return pay
+  const s = await getSettings()
+  const o = await cashfree(s, 'GET', `/orders/${encodeURIComponent(pay.orderId)}`)
+  if (o.order_status === 'PAID') {
+    if (Math.round(Number(o.order_amount) * 100) !== Math.round(pay.amount * 100)) {
+      await Payment.updateOne({ _id: pay._id }, { status: 'failed', error: `Amount mismatch: paid ${o.order_amount}` })
+      pay.status = 'failed'
+      return pay
+    }
+    const won = await Payment.findOneAndUpdate({ _id: pay._id, credited: false }, { $set: { credited: true, status: 'paid', paidAt: new Date() } }, { new: true })
+    if (won) {
+      try {
+        await addCredits(pay.org, pay.credits, 'purchase', { ref: pay.orderId, note: `Paid ₹${pay.amount} online` })
+      } catch (e) {
+        await Payment.updateOne({ _id: pay._id }, { credited: false, error: e.message }) // retried on the next check
+        throw e
+      }
+      console.log(`[pay] ${pay.orderId} paid ₹${pay.amount}: ${pay.credits} credits added`)
+    }
+    Object.assign(pay, { status: 'paid', credited: true })
+  } else if (['EXPIRED', 'TERMINATED'].includes(o.order_status)) {
+    await Payment.updateOne({ _id: pay._id, credited: false }, { status: 'expired' })
+    pay.status = 'expired'
+  }
+  return pay
+}
+
+const paymentRoutes = Router()
+
+// Cashfree calls this after a payment. The signature is checked, then the order is asked for again anyway.
+paymentRoutes.post('/cashfree/webhook', async (req, res) => {
+  const s = await getSettings()
+  const secret = unseal(s.payments?.secretEnc || '')
+  const ts = String(req.get('x-webhook-timestamp') || '')
+  const sig = String(req.get('x-webhook-signature') || '')
+  const expect = secret && req.rawBody ? crypto.createHmac('sha256', secret).update(ts + req.rawBody).digest('base64') : ''
+  const ok = expect && sig.length === expect.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expect))
+  if (!ok) throw httpError(401, 'Bad signature')
+  const orderId = String(req.body?.data?.order?.order_id || '')
+  const pay = /^drp_[a-f0-9]{24}$/.test(orderId) ? await Payment.findOne({ orderId }) : null
+  if (pay) await verifyPayment(pay)
+  res.json({ ok: true })
+})
+
+paymentRoutes.use(requireOrg)
+
+paymentRoutes.post('/orders', rateLimit({ windowMs: 60_000, max: 6, key: req => `pay:${req.user._id}`, message: 'Please wait a moment before trying again.' }), async (req, res) => {
+  const s = await getSettings({ fresh: true })
+  if (!paymentsReady(s)) throw httpError(503, 'Online payment is not available yet. Ask the Drape admin to add credits.', 'PAYMENTS_OFF')
+  const amount = Number(req.body?.amount)
+  if (!(s.payments.packs || []).includes(amount)) throw httpError(400, 'Choose one of the credit packs')
+  let phone = String(req.body?.phone ?? req.user.phone ?? '').replace(/[\s-]/g, '').replace(/^(\+91|91(?=\d{10}$)|0(?=\d{10}$))/, '')
+  if (!/^[6-9]\d{9}$/.test(phone)) throw httpError(400, 'Enter a 10-digit mobile number for the payment receipt', 'PHONE_NEEDED')
+  if (phone !== req.user.phone) await User.updateOne({ _id: req.user._id }, { phone })
+  const base = config.publicUrl || `${req.protocol}://${req.get('host')}`
+  const pay = new Payment({ org: req.user._id, amount, credits: amount, mode: s.payments.mode })
+  pay.orderId = `drp_${pay._id}`
+  await pay.save()
+  let o
+  try {
+    o = await cashfree(s, 'POST', '/orders', {
+      order_id: pay.orderId,
+      order_amount: amount,
+      order_currency: 'INR',
+      customer_details: { customer_id: `org_${req.user._id}`, customer_phone: phone, customer_email: req.user.email, customer_name: (req.user.orgName || req.user.name || 'Drape shop').slice(0, 60) },
+      order_meta: { return_url: `${base}/pay/done?order_id={order_id}`, ...(base.startsWith('https://') ? { notify_url: `${base}/api/payments/cashfree/webhook` } : {}) },
+      order_note: `${amount} Drape credits`,
+    })
+  } catch (e) {
+    await Payment.updateOne({ _id: pay._id }, { status: 'failed', error: e.message.slice(0, 300) })
+    throw e
+  }
+  await Payment.updateOne({ _id: pay._id }, { cfOrderId: String(o.cf_order_id || '') })
+  res.status(201).json({
+    orderId: pay.orderId, amount, credits: amount,
+    payUrl: `${base}/pay#s=${encodeURIComponent(o.payment_session_id)}&o=${pay.orderId}`,
+  })
+})
+
+paymentRoutes.get('/orders/:orderId', async (req, res) => {
+  const pay = await Payment.findOne({ orderId: String(req.params.orderId), org: req.user._id })
+  if (!pay) throw httpError(404, 'Payment not found')
+  await verifyPayment(pay).catch(e => console.error('[pay] verify', e.message))
+  const user = await User.findById(req.user._id).select('credits').lean()
+  res.json({ orderId: pay.orderId, status: pay.status, amount: pay.amount, credits: pay.credits, balance: user?.credits ?? 0 })
+})
+
+paymentRoutes.get('/', async (req, res) => {
+  const payments = await Payment.find({ org: req.user._id }).sort({ createdAt: -1 }).limit(20).select('orderId amount credits status createdAt paidAt').lean()
+  res.json({ payments })
+})
+
+const PAY_PAGE = `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Drape · Buy credits</title>
+<style>body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f5f5f6;color:#0a0a0a;display:flex;min-height:100vh;align-items:center;justify-content:center}
+.c{background:#fff;border-radius:20px;padding:28px 24px;max-width:340px;text-align:center;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+.s{width:28px;height:28px;border:3px solid #e4e4e7;border-top-color:#0a0a0a;border-radius:50%;margin:0 auto 16px;animation:r 1s linear infinite}@keyframes r{to{transform:rotate(360deg)}}
+p{color:#71717a;font-size:14px;line-height:1.5}</style>
+<script src="https://sdk.cashfree.com/js/v3/cashfree.js"></script></head>
+<body><div class="c"><div class="s" id="sp"></div><h3 id="t">Opening secure payment…</h3><p id="m">Powered by Cashfree. Pay with UPI, card or net banking.</p></div>
+<script>
+const h = new URLSearchParams(location.hash.slice(1)); const sid = h.get('s')
+const say = (t, m) => { document.getElementById('sp').style.display = 'none'; document.getElementById('t').textContent = t; document.getElementById('m').textContent = m }
+if (!sid) say('Payment link is incomplete', 'Start the payment again from the Drape app.')
+else if (!window.Cashfree) say('Could not load Cashfree', 'Check your internet connection and try again.')
+else Cashfree({ mode: '__MODE__' }).checkout({ paymentSessionId: sid, redirectTarget: '_self' }).then(r => { if (r && r.error) say('Payment did not open', r.error.message || 'Please try again from the app.') })
+</script></body></html>`
+
+function payDonePage(state, pay) {
+  const esc = t => String(t).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch])
+  const [title, text] = state === 'paid'
+    ? ['Payment successful', `${pay.credits} credits were added to your shop. Go back to the Drape app.`]
+    : state === 'created'
+      ? ['Payment not finished', 'If money was taken, the credits are added within a few minutes. Otherwise try again from the app.']
+      : ['Payment failed', 'No credits were added. Please try again from the Drape app.']
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Drape · ${esc(title)}</title>
+<style>body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f5f5f6;color:#0a0a0a;display:flex;min-height:100vh;align-items:center;justify-content:center}
+.c{background:#fff;border-radius:20px;padding:28px 24px;max-width:340px;text-align:center}p{color:#71717a;font-size:14px;line-height:1.5}
+a{display:inline-block;margin-top:10px;background:#0a0a0a;color:#fff;text-decoration:none;padding:12px 22px;border-radius:12px;font-weight:600}</style></head>
+<body><div class="c"><h2>${state === 'paid' ? '✓ ' : ''}${esc(title)}</h2><p>${esc(text)}</p><a href="drape://credits">Back to Drape</a></div></body></html>`
+}
 
 /* ====================================================================================================
  * Routes: /api/admin   (was src/routes/admin.js)
@@ -2532,12 +2889,43 @@ adminRoutes.get('/jobs', async (req, res) => {
   res.json({ jobs, total, page: p, limit })
 })
 
+/* ---------- payments ---------- */
+adminRoutes.get('/payments', async (req, res) => {
+  const { limit, skip, page: p } = page(req)
+  const filter = ['created', 'paid', 'failed', 'expired'].includes(req.query.status) ? { status: req.query.status } : {}
+  const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1)
+  const [payments, total, month] = await Promise.all([
+    Payment.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).populate('org', 'name orgName email').lean(),
+    Payment.countDocuments(filter),
+    Payment.aggregate([{ $match: { status: 'paid', paidAt: { $gte: monthStart } } }, { $group: { _id: null, amount: { $sum: '$amount' }, n: { $sum: 1 } } }]),
+  ])
+  res.json({ payments, total, page: p, limit, month: { amount: month[0]?.amount || 0, count: month[0]?.n || 0 } })
+})
+
+// Checks the saved Cashfree keys: asking for an order that does not exist answers 404 with good keys, 401 with bad ones.
+adminRoutes.post('/payments/test', async (_req, res) => {
+  const s = await getSettings({ fresh: true })
+  try {
+    await cashfree(s, 'GET', '/orders/drape_key_check')
+    res.json({ ok: true })
+  } catch (e) {
+    if (e.cfStatus === 404) return res.json({ ok: true, mode: s.payments?.mode })
+    throw e
+  }
+})
+
 /* ---------- settings ---------- */
 adminRoutes.get('/settings', async (_req, res) => {
-  res.json({ settings: await getSettings({ fresh: true }), categories: CATEGORIES })
+  res.json({ settings: settingsView(await getSettings({ fresh: true })), categories: CATEGORIES })
 })
 
 const TIME = /^([01]\d|2[0-3]):[0-5]\d$/
+// The Cashfree secret never leaves the server: the panel only sees whether it is set and its last 4 characters.
+function settingsView(s) {
+  const { secretEnc, ...pay } = s.payments || {}
+  const secret = secretEnc ? unseal(secretEnc) : ''
+  return { ...s, payments: { ...pay, secretSet: !!secret, secretHint: secret ? secret.slice(-4) : '', secretBroken: !!secretEnc && !secret } }
+}
 adminRoutes.put('/settings', async (req, res) => {
   const b = req.body || {}
   const set = {}
@@ -2547,7 +2935,30 @@ adminRoutes.put('/settings', async (req, res) => {
   n('guestDailyLimit', 0, 1000, 'Guest daily limit')
   n('maxVideoSeconds', 2, 15, 'Max clip length')
   n('liveMinutes', 1, 60, 'Live session length')
+  n('liveCreditsPerHour', 0, 100000, 'Live credits per hour')
   if (b.guestEnabled !== undefined) set.guestEnabled = !!b.guestEnabled
+  const pay = b.payments || {}
+  if (pay.enabled !== undefined) set['payments.enabled'] = !!pay.enabled
+  if (pay.mode !== undefined) {
+    if (!['sandbox', 'production'].includes(pay.mode)) throw httpError(400, 'Mode must be sandbox (test) or production (live)')
+    set['payments.mode'] = pay.mode
+  }
+  if (pay.appId !== undefined) {
+    const v = str(pay.appId, 120)
+    if (v && !/^[A-Za-z0-9_-]{6,120}$/.test(v)) throw httpError(400, 'The Cashfree App ID looks wrong')
+    set['payments.appId'] = v
+  }
+  if (pay.secret !== undefined && pay.secret !== '') {
+    const v = str(pay.secret, 200)
+    if (!/^[A-Za-z0-9_-]{10,200}$/.test(v)) throw httpError(400, 'The Cashfree secret key looks wrong')
+    set['payments.secretEnc'] = seal(v)
+  }
+  if (pay.clearSecret === true) set['payments.secretEnc'] = ''
+  if (pay.packs !== undefined) {
+    const list = (Array.isArray(pay.packs) ? pay.packs : String(pay.packs).split(',')).map(x => Number(String(x).trim())).filter(x => x)
+    if (!list.length || list.length > 8 || list.some(x => !Number.isInteger(x) || x < 10 || x > 500000)) throw httpError(400, 'Packs must be 1 to 8 whole rupee amounts between 10 and 500000')
+    set['payments.packs'] = [...new Set(list)].sort((a, c) => a - c)
+  }
 
   const g = b.gpu || {}
   if (g.autoStart !== undefined) set['gpu.autoStart'] = !!g.autoStart
@@ -2576,6 +2987,8 @@ adminRoutes.put('/settings', async (req, res) => {
       try { new Intl.DateTimeFormat('en', { timeZone: s.timezone }) } catch { throw httpError(400, 'Unknown time zone') }
       set['gpu.schedule.timezone'] = s.timezone
     }
+    if (s.rentAndDestroy !== undefined) set['gpu.schedule.rentAndDestroy'] = !!s.rentAndDestroy
+    if (s.leadMinutes !== undefined) set['gpu.schedule.leadMinutes'] = intIn(s.leadMinutes, 0, 90, 'Rent early by (minutes)')
   }
   const f = (k, min, max, label) => {
     if (g[k] === undefined) return
@@ -2584,6 +2997,8 @@ adminRoutes.put('/settings', async (req, res) => {
     set[`gpu.${k}`] = v
   }
   f('maxPricePerHour', 0.05, 20, 'Max price per hour')
+  f('fallbackMaxPrice', 0.1, 5, 'Best-available price cap')
+  if (g.poolSize !== undefined) set['gpu.poolSize'] = intIn(g.poolSize, 1, 10, 'Number of GPUs')
   f('minPricePerHour', 0, 20, 'Min price per hour')
   if (g.minPricePerHour !== undefined || g.maxPricePerHour !== undefined) {
     const cur = (await getSettings({ fresh: true })).gpu
@@ -2626,10 +3041,18 @@ adminRoutes.put('/settings', async (req, res) => {
     if (!/^https:\/\/[^\s'"`$;|&<>]+$/.test(v)) throw httpError(400, 'Start script URL must be a plain https URL')
     set['gpu.onstartUrl'] = v
   }
+  if (set['payments.enabled']) {
+    const cur = (await getSettings({ fresh: true })).payments || {}
+    const appId = set['payments.appId'] ?? cur.appId
+    const secret = set['payments.secretEnc'] ?? cur.secretEnc
+    if (!appId || !secret) throw httpError(400, 'Add the Cashfree App ID and secret key before turning payments on')
+  }
   await Settings.updateOne({ _id: 'global' }, { $set: set }, { upsert: true })
   clearSettingsCache()
-  await audit(req, 'settings.update', 'global', set)
-  res.json({ settings: await getSettings({ fresh: true }) })
+  const logged = { ...set }
+  if (logged['payments.secretEnc'] !== undefined) logged['payments.secretEnc'] = logged['payments.secretEnc'] ? '(changed)' : '(removed)'
+  await audit(req, 'settings.update', 'global', logged)
+  res.json({ settings: settingsView(await getSettings({ fresh: true })) })
 })
 
 /* ---------- audit ---------- */
@@ -2687,16 +3110,41 @@ async function serverOr404(id) {
 }
 
 gpuAdminRoutes.get('/overview', async (_req, res) => {
-  const [settings, servers, status] = await Promise.all([getSettings({ fresh: true }), GpuServer.find().sort({ priority: 1, createdAt: 1 }), publicStatus()])
+  const [settings, servers, status, live, credit] = await Promise.all([getSettings({ fresh: true }), GpuServer.find().sort({ priority: 1, createdAt: 1 }), publicStatus(), liveBusyIds(), vastCredit().catch(() => null)])
+  const burn = burnPerHour(servers)
   res.json({
+    credit: credit ? { ...credit, burnPerHour: Math.round(burn * 1000) / 1000, hoursLeft: burn > 0 ? Math.round((credit.credit / burn) * 10) / 10 : null } : { credit: null },
     configured: vastConfigured(),
     workerTokenSet: !!config.workerToken,
     status,
     manager: managerInfo(),
     gpu: settings.gpu,
-    servers: servers.filter(s => s.lastStatus !== 'destroyed').map(view),
+    servers: servers.filter(s => s.lastStatus !== 'destroyed').map(s => ({ ...view(s), live: live.has(String(s._id)) })), // live: a customer is streaming on it
     removed: servers.filter(s => s.lastStatus === 'destroyed').map(view),
   })
+})
+
+// Vast.ai account credit (prepaid balance), cached for a minute.
+let creditCache = { at: 0, value: null }
+async function vastCredit({ fresh = false } = {}) {
+  if (!vastConfigured()) return null
+  if (!fresh && creditCache.value && Date.now() - creditCache.at < 60_000) return creditCache.value
+  const v = vast()
+  if (typeof v.currentUser !== 'function') return null
+  const u = await v.currentUser()
+  const credit = Number(u.credit ?? u.balance)
+  if (!Number.isFinite(credit)) return null
+  creditCache = { at: Date.now(), value: { credit: Math.round(credit * 100) / 100, checkedAt: new Date() } }
+  return creditCache.value
+}
+const burnPerHour = servers => servers
+  .filter(s => s.lastStatus !== 'destroyed' && (s.lastStatus === 'running' || s.intendedStatus === 'running'))
+  .reduce((n, s) => n + (s.pricePerHour || 0), 0)
+
+gpuAdminRoutes.get('/credit', async (req, res) => {
+  const [credit, servers] = await Promise.all([vastCredit({ fresh: req.query.fresh === '1' }).catch(e => ({ error: e.message })), GpuServer.find().lean()])
+  const burn = burnPerHour(servers)
+  res.json({ configured: vastConfigured(), ...(credit || {}), burnPerHour: Math.round(burn * 1000) / 1000, hoursLeft: credit?.credit != null && burn > 0 ? Math.round((credit.credit / burn) * 10) / 10 : null })
 })
 
 // Live refresh from Vast now (instead of waiting for the next tick).
@@ -2751,6 +3199,32 @@ gpuAdminRoutes.post('/rent', async (req, res) => {
   touch()
   kick()
   res.status(201).json({ server: view(srv) })
+})
+
+// "Add GPU": rent one more GPU now and raise the pool size to match. The cheapest offer inside the auto-rent rules;
+// if there is none, the best WearAct-capable GPU up to the fallback price cap (your GPU model first, then the fastest).
+gpuAdminRoutes.post('/add', async (req, res) => {
+  if (!vastConfigured()) throw httpError(400, 'Set VAST_API_KEY on the server first.')
+  if (!config.workerToken || config.workerToken.length < 24) throw httpError(400, 'Set WORKER_TOKEN (24+ random characters) on the server before renting a GPU.')
+  const s = await getSettings({ fresh: true })
+  if (s.gpu.power === 'off') throw httpError(409, 'Live try-on is switched off. Choose Auto or Always on first, then add GPUs.', 'GPU_OFF')
+  const count = await GpuServer.countDocuments({ enabled: true, lastStatus: { $ne: 'destroyed' } })
+  if (count >= 10) throw httpError(409, 'The pool already has 10 GPUs, the most it can use.', 'POOL_FULL')
+  if (state.renting) throw httpError(409, 'A GPU is being rented right now. Try again in a few seconds.', 'RENTING')
+  let fallback = false
+  let srv = await autoRent(s.gpu, 'added in the Admin Panel')
+  if (!srv) {
+    fallback = true
+    srv = await autoRent(fallbackRules(s.gpu), 'added in the Admin Panel (best available)')
+  }
+  if (!srv) throw httpError(409, `No GPU that can run WearAct is free on Vast.ai up to ${Math.max(s.gpu.maxPricePerHour, s.gpu.fallbackMaxPrice || 1)}/h right now. Try again in a few minutes.`, 'NO_OFFER')
+  const poolSize = Math.min(10, Math.max((s.gpu.poolSize || 1) + 1, count + 1))
+  await Settings.updateOne({ _id: 'global' }, { $set: { 'gpu.poolSize': poolSize } })
+  clearSettingsCache()
+  await audit(req, 'gpu.add', srv.vastId, { gpu: srv.gpuName, price: srv.pricePerHour, fallback, poolSize })
+  touch()
+  kick()
+  res.status(201).json({ server: view(srv), fallback, poolSize })
 })
 
 // Add an instance that was rented by hand in the Vast console.
@@ -2879,7 +3353,7 @@ async function authorise(req) {
   const s = await getSettings()
   const end = new Date(new Date(job.startedAt).getTime() + s.liveMinutes * 60_000)
   if (end <= new Date()) return { status: 410 }
-  const gpu = await liveServer()
+  const gpu = await liveServer(job)
   if (!gpu || !gpu.publicIp || !gpu.workerPort) return { status: 503 }
   return { job, gpu, end }
 }
@@ -2963,7 +3437,7 @@ function createApp() {
     },
     maxAge: 600,
   }))
-  app.use(express.json({ limit: '1mb' }))
+  app.use(express.json({ limit: '1mb', verify: (req, _res, buf) => { if (req.originalUrl.startsWith('/api/payments/cashfree/webhook')) req.rawBody = buf.toString('utf8') } }))
 
   /* ---------- health ---------- */
   app.get('/', (_req, res) => res.json({ name: 'drape-tryon-server', ok: true }))
@@ -2993,6 +3467,7 @@ function createApp() {
   app.use('/api/auth', authRoutes)
   app.use('/api/products', productRoutes)
   app.use('/api/credits', creditRoutes)
+  app.use('/api/payments', paymentRoutes)
   app.use('/api/admin/gpu', gpuAdminRoutes)
   app.use('/api/admin', adminRoutes)
 
@@ -3000,6 +3475,21 @@ function createApp() {
   app.use('/api', tryonRoutes)
 
   // Live try-on page: the app opens it in a WebView (https is required for the camera).
+  // Cashfree checkout page (the app opens it in the browser) and the page Cashfree returns to after paying.
+  app.get('/pay', async (_req, res) => {
+    const s = await getSettings()
+    res.set({ 'Cache-Control': 'no-store' })
+    res.type('html').send(PAY_PAGE.replace('__MODE__', s.payments?.mode === 'production' ? 'production' : 'sandbox'))
+  })
+  app.get('/pay/done', async (req, res) => {
+    const orderId = String(req.query.order_id || '')
+    const pay = /^drp_[a-f0-9]{24}$/.test(orderId) ? await Payment.findOne({ orderId }) : null
+    let state = 'unknown'
+    if (pay) { await verifyPayment(pay).catch(e => console.error('[pay] verify', e.message)); state = pay.status }
+    res.set({ 'Cache-Control': 'no-store' })
+    res.type('html').send(payDonePage(state, pay))
+  })
+
   app.get('/live', (_req, res) => {
     res.set({ 'Cache-Control': 'no-cache', 'Permissions-Policy': 'camera=(self)' })
     res.type('html').send(LIVE_PAGE)
@@ -3687,7 +4177,16 @@ const LIVE_PAGE = `<!DOCTYPE html>
       if (left <= 0) finish()
     }
   }, 1000)
-  setInterval(() => { if (phase === 'live' || phase === 'queue' || phase === 'connecting') api('').catch(() => {}) }, 15000)
+  // keep-alive; also charges the minutes used. The session ends here when the shop's credits run out.
+  setInterval(() => {
+    if (phase !== 'live' && phase !== 'queue' && phase !== 'connecting') return
+    api('').then(st => {
+      if (st && st.balance !== undefined) post({ type: 'balance', balance: st.balance })
+      if (phase !== 'live' || !st || st.status === 'processing') return
+      if (/credits ran out/i.test(st.error || '')) return fail('Your credits ran out', 'Buy more credits in the Drape app to continue.', { code: 'INSUFFICIENT_CREDITS' })
+      finish()
+    }).catch(() => {})
+  }, 15000)
 
   /* ---------- buttons ---------- */
   function close() {
@@ -3844,6 +4343,13 @@ export {
   Product,
   CreditRequest,
   Transaction,
+  Payment,
+  billLive,
+  liveDue,
+  seal,
+  unseal,
+  setCashfreeFetch,
+  verifyPayment,
   Job,
   BlobDoc,
   GpuServer,

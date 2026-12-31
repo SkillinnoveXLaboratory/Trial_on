@@ -564,7 +564,7 @@ describe('Live try-on with auto-rented GPUs', () => {
     await setSettings({
       'gpu.power': 'auto', 'gpu.autoRent': true, 'gpu.gpuNames': ['RTX 5090'], 'gpu.minPricePerHour': 0.2, 'gpu.maxPricePerHour': 0.5,
       'gpu.minGpuRamGb': 30, 'gpu.minCpuRamGb': 30, 'gpu.minReliability': 0.98, 'gpu.idleMinutes': 2, 'gpu.schedule.enabled': false,
-      creditCostVideo: 5, liveMinutes: 5, guestDailyLimit: 1,
+      creditCostVideo: 5, liveCreditsPerHour: 0, liveMinutes: 5, guestDailyLimit: 1,
     })
     fake = makeFakeVast()
     let next = 500
@@ -630,7 +630,11 @@ describe('Live try-on with auto-rented GPUs', () => {
     assert.equal(creates().length, 1) // one rent only while it boots
   })
 
+  let waiting = []
   test('the page waits, then gets a signed stream address and is charged once', async () => {
+    // the customer from the test above steps away for now (one GPU: an earlier waiting customer would go first)
+    waiting = (await Job.find({ kind: 'live', status: 'queued' }).select('_id').lean()).map(j => j._id)
+    await Job.updateMany({ _id: { $in: waiting } }, { lastPingAt: new Date(Date.now() - 5 * 60_000) })
     const s = (await api('POST', '/api/live', { token: org.token, body: { productId: product._id } })).data.session
     assert.equal((await api('GET', `/api/live/${s.id}?k=wrong-key-wrong-key-wrong`)).status, 404)
     let st = await live(`/${s.id}`, s.key)
@@ -696,6 +700,7 @@ describe('Live try-on with auto-rented GPUs', () => {
   })
 
   test('stops after 2 idle minutes, and replaces a GPU that cannot resume', async () => {
+    await Job.updateMany({ _id: { $in: waiting } }, { lastPingAt: new Date() }) // the customer who stepped away is back, still waiting
     const first = creates()[0][3]
     // a page that is still open keeps the GPU on…
     gpu._setActivity(Date.now() - 3 * 60_000)
@@ -897,5 +902,305 @@ describe('Live try-on with auto-rented GPUs', () => {
     await gpu.tick() // no port: the server does not try to reach it and keeps it healthy
     srv = await GpuServer.findOne({ vastId: 9001 })
     assert.equal(srv.healthy, true)
+  })
+})
+
+/* ---------- GPU pool: one live customer per GPU, "Add GPU" ---------- */
+describe('GPU pool with several GPUs', () => {
+  let fake
+  let org
+  let product
+  let offers
+  const ready = new Set()
+  const TUNNEL = host => `https://${host.replace(/[.:]/g, '-')}.trycloudflare.com`
+  const boot = id => Object.assign(fake.instances.get(id), { actual_status: 'running', intended_status: 'running', public_ipaddr: `10.2.0.${id % 250}`, ports: { '8000/tcp': [{ HostIp: '0.0.0.0', HostPort: '42000' }] } })
+  const hostOf = id => `10.2.0.${id % 250}:42000`
+  const creates = () => fake.calls.filter(c => c[0] === 'create')
+  const live = (path, key, init = {}) => api(init.method || 'GET', `/api/live${path}${path.includes('?') ? '&' : '?'}k=${encodeURIComponent(key)}`, init)
+  const open = async () => (await api('POST', '/api/live', { token: org.token, body: { productId: product._id } })).data.session
+
+  before(async () => {
+    await GpuServer.deleteMany({})
+    await Job.updateMany({ status: { $in: ['queued', 'starting_gpu', 'processing'] } }, { status: 'failed' })
+    await setSettings({
+      'gpu.power': 'auto', 'gpu.autoRent': true, 'gpu.gpuNames': ['RTX 5090'], 'gpu.minPricePerHour': 0.3, 'gpu.maxPricePerHour': 0.41,
+      'gpu.minGpuRamGb': 30, 'gpu.minCpuRamGb': 30, 'gpu.minReliability': 0.98, 'gpu.idleMinutes': 2, 'gpu.schedule.enabled': false,
+      'gpu.poolSize': 1, 'gpu.fallbackMaxPrice': 1, creditCostVideo: 0, liveCreditsPerHour: 0, liveMinutes: 5, guestDailyLimit: 5,
+    })
+    fake = makeFakeVast()
+    let next = 700
+    offers = [
+      { id: 31, gpu_name: 'RTX 5090', num_gpus: 1, gpu_ram: 32607, cpu_ram: 64000, reliability: 0.995, geolocation: 'Texas, US', dph_total: 0.39, cuda_max_good: 13, disk_space: 300, dlperf: 200 },
+      { id: 32, gpu_name: 'RTX 5090', num_gpus: 1, gpu_ram: 32607, cpu_ram: 64000, reliability: 0.995, geolocation: 'Japan, JP', dph_total: 0.36, cuda_max_good: 13, disk_space: 300, dlperf: 200 },
+    ]
+    fake.searchOffers = async query => {
+      fake.lastQuery = query
+      return offers
+    }
+    fake.createInstance = async (offerId, body) => {
+      const id = ++next
+      fake.calls.push(['create', offerId, body, id])
+      fake.instances.set(id, { id, actual_status: 'loading', intended_status: 'running', gpu_name: 'RTX 5090', num_gpus: 1, gpu_ram: 32607, dph_total: 0.4, ports: {} })
+      return id
+    }
+    setVastClient(fake)
+    gpu.setWorkerFetch(async url => {
+      const host = new URL(url).host
+      const up = ready.has(host)
+      return new Response(JSON.stringify({ ready: up, loading: !up, active: 0, live_url: up ? TUNNEL(host) : '' }), { headers: { 'content-type': 'application/json' } })
+    })
+    gpu._resetForTests()
+    org = await register('pool@shop.dev')
+    product = (await api('POST', '/api/products', { token: org.token, form: productForm({ name: 'Pool Shirt', category: 'Shirts', type: 'shirt' }) })).data.product
+  })
+
+  test('validates the pool size and refuses Add GPU while switched off', async () => {
+    assert.equal((await api('PUT', '/api/admin/settings', { token: adminToken, body: { gpu: { poolSize: 11 } } })).status, 400)
+    assert.equal((await api('PUT', '/api/admin/settings', { token: adminToken, body: { gpu: { poolSize: 0 } } })).status, 400)
+    assert.equal((await api('PUT', '/api/admin/settings', { token: adminToken, body: { gpu: { fallbackMaxPrice: 9 } } })).status, 400)
+    assert.equal((await api('POST', '/api/gpu/add'.replace('/api/', '/api/admin/'), {})).status, 401)
+    await setSettings({ 'gpu.power': 'off' })
+    const off = await api('POST', '/api/admin/gpu/add', { token: adminToken })
+    assert.equal(off.status, 409)
+    assert.equal(off.data.code, 'GPU_OFF')
+    await setSettings({ 'gpu.power': 'auto' })
+  })
+
+  test('Add GPU rents the cheapest offer in the rules and raises the pool size', async () => {
+    const r = await api('POST', '/api/admin/gpu/add', { token: adminToken })
+    assert.equal(r.status, 201, JSON.stringify(r.data))
+    assert.equal(r.data.fallback, false)
+    assert.equal(r.data.poolSize, 2)
+    assert.equal(creates().at(-1)[1], 32) // $0.36 beats $0.39
+    assert.deepEqual(fake.lastQuery.dph_total, { gte: 0.3, lte: 0.41 })
+  })
+
+  test('with nothing inside the rules, Add GPU takes the best available GPU under the fallback cap', async () => {
+    offers = [
+      { id: 41, gpu_name: 'RTX A6000', num_gpus: 1, gpu_ram: 49140, cpu_ram: 64000, reliability: 0.99, geolocation: 'Ohio, US', dph_total: 0.45, cuda_max_good: 13, disk_space: 300, dlperf: 90 },
+      { id: 42, gpu_name: 'RTX 5090', num_gpus: 1, gpu_ram: 32607, cpu_ram: 64000, reliability: 0.99, geolocation: 'Spain, ES', dph_total: 0.55, cuda_max_good: 13, disk_space: 300, dlperf: 200 },
+      { id: 43, gpu_name: 'H100 SXM', num_gpus: 1, gpu_ram: 81559, cpu_ram: 128000, reliability: 0.99, geolocation: 'Utah, US', dph_total: 1.9, cuda_max_good: 13, disk_space: 300, dlperf: 400 },
+    ]
+    const orig = fake.searchOffers
+    fake.searchOffers = async query => { // honour the price filter like Vast does
+      fake.lastQuery = query
+      return offers.filter(o => o.dph_total >= (query.dph_total?.gte ?? 0) && o.dph_total <= (query.dph_total?.lte ?? 99) && (!query.gpu_name || query.gpu_name.in.includes(o.gpu_name)))
+    }
+    const r = await api('POST', '/api/admin/gpu/add', { token: adminToken })
+    fake.searchOffers = orig
+    assert.equal(r.status, 201, JSON.stringify(r.data))
+    assert.equal(r.data.fallback, true)
+    assert.equal(creates().at(-1)[1], 42) // your model (RTX 5090) first, the $1.90 H100 is above the cap
+    assert.equal(r.data.poolSize, 3)
+  })
+
+  test('two customers stream on two different GPUs; a third waits for a free one', async () => {
+    const ids = creates().map(c => c[3])
+    assert.equal(ids.length, 2)
+    for (const id of ids.slice(0, 2)) { boot(id); ready.add(hostOf(id)) }
+    await gpu.tick()
+    await gpu.tick()
+    const a = await open()
+    const b = await open()
+    const c = await open()
+    assert.equal((await live(`/${a.id}`, a.key)).data.ready, true)
+    assert.equal((await live(`/${b.id}`, b.key)).data.ready, true)
+    assert.equal((await live(`/${c.id}`, c.key)).data.ready, false) // first come, first served: two GPUs, two earlier customers
+    const ga = await live(`/${a.id}/start`, a.key, { method: 'POST' })
+    const gb = await live(`/${b.id}/start`, b.key, { method: 'POST' })
+    assert.equal(ga.status, 200, JSON.stringify(ga.data))
+    assert.equal(gb.status, 200, JSON.stringify(gb.data))
+    assert.notEqual(new URL(ga.data.ws).host, new URL(gb.data.ws).host) // one customer per GPU
+    const gc = await live(`/${c.id}/start`, c.key, { method: 'POST' })
+    assert.equal(gc.status, 409)
+    const st = (await api('GET', '/api/gpu/status')).data
+    assert.equal(st.state, 'busy')
+    assert.ok(st.etaSeconds > 200) // until the first 5-minute session ends
+    // a reconnect stays on its own GPU
+    assert.equal(new URL((await live(`/${a.id}/start`, a.key, { method: 'POST' })).data.ws).host, new URL(ga.data.ws).host)
+    // the first customer leaves: the waiting one gets that GPU
+    await live(`/${a.id}/end`, a.key, { method: 'POST' })
+    assert.equal((await live(`/${c.id}`, c.key)).data.ready, true)
+    const gc2 = await live(`/${c.id}/start`, c.key, { method: 'POST' })
+    assert.equal(gc2.status, 200)
+    assert.equal(new URL(gc2.data.ws).host, new URL(ga.data.ws).host)
+    await live(`/${b.id}/end`, b.key, { method: 'POST' })
+    await live(`/${c.id}/end`, c.key, { method: 'POST' })
+  })
+
+  test('lowering the pool size stops the idle GPUs above it', async () => {
+    await setSettings({ 'gpu.power': 'on', 'gpu.poolSize': 1 })
+    const before = fake.calls.filter(x => x[0] === 'stopped').length
+    await gpu.tick()
+    assert.equal(fake.calls.filter(x => x[0] === 'stopped').length, before + 1)
+    await setSettings({ 'gpu.power': 'auto' })
+  })
+
+  test('rent-and-destroy schedule: rents before the start, destroys auto GPUs after the end', async () => {
+    const bad = await api('PUT', '/api/admin/settings', { token: adminToken, body: { gpu: { schedule: { leadMinutes: 200 } } } })
+    assert.equal(bad.status, 400)
+    for (const s of await GpuServer.find({ lastStatus: { $ne: 'destroyed' } })) { await fake.destroy?.(s.vastId); await GpuServer.updateOne({ _id: s._id }, { lastStatus: 'destroyed' }) }
+    const hhmm = d => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d)
+    const soon = new Date(Date.now() + 10 * 60_000) // opens in 10 min, lead 20 min: rent now
+    const ok = await api('PUT', '/api/admin/settings', { token: adminToken, body: { gpu: { poolSize: 1, schedule: { enabled: true, days: [0, 1, 2, 3, 4, 5, 6], start: hhmm(soon), end: hhmm(new Date(Date.now() + 70 * 60_000)), rentAndDestroy: true, leadMinutes: 20 } } } })
+    assert.equal(ok.status, 200, JSON.stringify(ok.data))
+    assert.equal(ok.data.settings.gpu.schedule.rentAndDestroy, true)
+    offers = [{ id: 33, gpu_name: 'RTX 5090', num_gpus: 1, gpu_ram: 32607, cpu_ram: 64000, reliability: 0.995, geolocation: 'Japan, JP', dph_total: 0.38, cuda_max_good: 13, disk_space: 300, dlperf: 200 }]
+    const made = creates().length
+    gpu._resetForTests()
+    await gpu.tick()
+    assert.equal(creates().length, made + 1)
+    const rented = await GpuServer.findOne({ lastStatus: { $ne: 'destroyed' }, auto: true }).sort({ createdAt: -1 })
+    assert.ok(rented)
+    // after the shop hours (and the idle wait), the auto GPU is destroyed, not stopped
+    await setSettings({ 'gpu.schedule.start': hhmm(new Date(Date.now() - 120 * 60_000)), 'gpu.schedule.end': hhmm(new Date(Date.now() - 60 * 60_000)) })
+    gpu._setActivity(Date.now() - 10 * 60_000)
+    await gpu.tick()
+    assert.equal((await GpuServer.findById(rented._id)).lastStatus, 'destroyed')
+    await setSettings({ 'gpu.schedule.enabled': false, 'gpu.schedule.rentAndDestroy': false })
+  })
+})
+
+describe('Per-minute live billing and Cashfree credit purchases', () => {
+  let org
+  const orders = new Map()
+  const cf = []
+  before(async () => {
+    org = await register('buyer@shop.dev')
+    await User.updateOne({ _id: org.user._id }, { credits: 10, phone: '' })
+    drape.setCashfreeFetch(async (url, init) => {
+      const u = new URL(url)
+      cf.push([init.method, u.pathname, init.headers])
+      if (init.headers['x-client-secret'] !== 'cfsk_test_secret_123456') return new Response(JSON.stringify({ message: 'authentication Failed' }), { status: 401 })
+      if (init.method === 'POST' && u.pathname.endsWith('/orders')) {
+        const b = JSON.parse(init.body)
+        orders.set(b.order_id, { order_id: b.order_id, order_amount: b.order_amount, order_status: 'ACTIVE' })
+        return new Response(JSON.stringify({ cf_order_id: 77, order_id: b.order_id, payment_session_id: 'session_abc', order_status: 'ACTIVE', body: b }), { status: 200 })
+      }
+      const id = decodeURIComponent(u.pathname.split('/').pop())
+      const o = orders.get(id)
+      return o ? new Response(JSON.stringify(o), { status: 200 }) : new Response(JSON.stringify({ message: 'order not found' }), { status: 404 })
+    })
+  })
+  after(() => drape.setCashfreeFetch(null))
+
+  test('billLive charges 100 credits an hour per started minute and ends the session when credits run out', async () => {
+    assert.equal(drape.liveDue(1, 100), 2)
+    assert.equal(drape.liveDue(60, 100), 100)
+    const t0 = Date.now() - 2.5 * 60_000 // 3rd minute running
+    const job = await Job.create({ org: org.user._id, kind: 'live', status: 'processing', ratePerHour: 100, startedAt: new Date(t0), lastPingAt: new Date() })
+    assert.equal(await drape.billLive(job, { minutes: 30 }), true)
+    assert.equal((await Job.findById(job._id)).cost, 5) // ceil(3 * 100 / 60)
+    assert.equal((await User.findById(org.user._id)).credits, 5)
+    assert.equal(await drape.billLive(await Job.findById(job._id), { minutes: 30 }), true) // same minute: nothing more
+    assert.equal((await User.findById(org.user._id)).credits, 5)
+    const tx = await Transaction.find({ org: org.user._id, kind: 'tryon_live', ref: String(job._id) })
+    assert.equal(tx.length, 1)
+    assert.equal(tx[0].delta, -5)
+    // 10 minutes in, only 5 credits left: ends
+    await Job.updateOne({ _id: job._id }, { startedAt: new Date(Date.now() - 9.5 * 60_000) })
+    assert.equal(await drape.billLive(await Job.findById(job._id), { minutes: 30 }), false)
+    const ended = await Job.findById(job._id)
+    assert.equal(ended.status, 'done')
+    assert.match(ended.error, /credits ran out/)
+    assert.equal((await User.findById(org.user._id)).credits, 5)
+  })
+
+  test('a live session needs credits for the first minute at the per-hour price', async () => {
+    await setSettings({ liveCreditsPerHour: 100, 'gpu.power': 'auto' })
+    await User.updateOne({ _id: org.user._id }, { credits: 1 })
+    const product = (await api('POST', '/api/products', { token: org.token, form: productForm({ name: 'Billing Kurta', category: 'Ethnic', type: 'kurta' }) })).data.product
+    const r = await api('POST', '/api/live', { token: org.token, body: { productId: product._id } })
+    assert.equal(r.status, 402)
+    assert.match(r.data.error, /100 credits per hour/)
+    const c = await api('GET', '/api/credits', { token: org.token })
+    assert.equal(c.data.costs.livePerHour, 100)
+    assert.equal(c.data.payments.enabled, false)
+  })
+
+  test('Cashfree keys: saved encrypted, never sent back, validated, and tested', async () => {
+    assert.equal((await api('PUT', '/api/admin/settings', { token: adminToken, body: { payments: { enabled: true } } })).status, 400) // no keys yet
+    assert.equal((await api('PUT', '/api/admin/settings', { token: adminToken, body: { payments: { packs: [5] } } })).status, 400)
+    assert.equal((await api('PUT', '/api/admin/settings', { token: adminToken, body: { payments: { mode: 'live' } } })).status, 400)
+    assert.equal((await api('PUT', '/api/admin/settings', { token: org.token, body: { payments: { appId: 'TEST123456' } } })).status, 403)
+    const ok = await api('PUT', '/api/admin/settings', { token: adminToken, body: { payments: { appId: 'TEST123456', secret: 'cfsk_test_secret_123456', mode: 'sandbox', enabled: true, packs: [500, 2000, 5000, 10000] } } })
+    assert.equal(ok.status, 200, JSON.stringify(ok.data))
+    const text = JSON.stringify(ok.data)
+    assert.ok(!text.includes('cfsk_test_secret_123456') && !text.includes('secretEnc'))
+    assert.equal(ok.data.settings.payments.secretSet, true)
+    assert.equal(ok.data.settings.payments.secretHint, '3456')
+    const raw = await Settings.findById('global').lean()
+    assert.ok(raw.payments.secretEnc.startsWith('v1.') && !raw.payments.secretEnc.includes('cfsk'))
+    const got = await api('GET', '/api/admin/settings', { token: adminToken })
+    assert.ok(!JSON.stringify(got.data).includes('secretEnc'))
+    const test1 = await api('POST', '/api/admin/payments/test', { token: adminToken })
+    assert.equal(test1.status, 200, JSON.stringify(test1.data))
+    assert.equal(test1.data.ok, true)
+  })
+
+  test('buying a pack: order, checkout link, credits added once when paid, webhook checked', async () => {
+    await User.updateOne({ _id: org.user._id }, { credits: 0 })
+    assert.equal((await api('POST', '/api/payments/orders', { token: org.token, body: { amount: 700, phone: '9876543210' } })).status, 400)
+    const nophone = await api('POST', '/api/payments/orders', { token: org.token, body: { amount: 500 } })
+    assert.equal(nophone.data.code, 'PHONE_NEEDED')
+    const o = await api('POST', '/api/payments/orders', { token: org.token, body: { amount: 500, phone: '+91 98765 43210' } })
+    assert.equal(o.status, 201, JSON.stringify(o.data))
+    assert.match(o.data.orderId, /^drp_[a-f0-9]{24}$/)
+    assert.match(o.data.payUrl, /\/pay#s=session_abc&o=drp_/)
+    assert.equal((await User.findById(org.user._id)).phone, '9876543210')
+    const post = cf.find(c => c[0] === 'POST')
+    assert.equal(post[2]['x-client-id'], 'TEST123456')
+    assert.match(post[1], /^\/pg\/orders$/)
+
+    let st = await api('GET', `/api/payments/orders/${o.data.orderId}`, { token: org.token })
+    assert.equal(st.data.status, 'created')
+    assert.equal(st.data.balance, 0)
+    // someone else cannot read it
+    const other = await register('other-buyer@shop.dev')
+    assert.equal((await api('GET', `/api/payments/orders/${o.data.orderId}`, { token: other.token })).status, 404)
+
+    // webhook with a wrong signature is refused
+    const body = JSON.stringify({ type: 'PAYMENT_SUCCESS_WEBHOOK', data: { order: { order_id: o.data.orderId } } })
+    const badHook = await api('POST', '/api/payments/cashfree/webhook', { body: JSON.parse(body), headers: { 'x-webhook-timestamp': '1', 'x-webhook-signature': 'nope' } })
+    assert.equal(badHook.status, 401)
+
+    orders.get(o.data.orderId).order_status = 'PAID'
+    const ts = String(Date.now())
+    const sig = hmacFor('sha256', 'cfsk_test_secret_123456').update(ts + body).digest('base64')
+    const hook = await fetch(base + '/api/payments/cashfree/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'x-webhook-timestamp': ts, 'x-webhook-signature': sig }, body })
+    assert.equal(hook.status, 200)
+    assert.equal((await User.findById(org.user._id)).credits, 500)
+    // the return page and the app check again: no double credit
+    const page = await fetch(`${base}/pay/done?order_id=${o.data.orderId}`)
+    assert.match(await page.text(), /Payment successful/)
+    st = await api('GET', `/api/payments/orders/${o.data.orderId}`, { token: org.token })
+    assert.equal(st.data.status, 'paid')
+    assert.equal(st.data.balance, 500)
+    assert.equal((await Transaction.find({ org: org.user._id, kind: 'purchase' })).length, 1)
+
+    const list = await api('GET', '/api/admin/payments', { token: adminToken })
+    assert.equal(list.status, 200)
+    assert.equal(list.data.month.amount, 500)
+    const payPage = await fetch(base + '/pay')
+    assert.match(await payPage.text(), /mode: 'sandbox'/)
+  })
+
+  test('an order paid with the wrong amount adds nothing', async () => {
+    const o = await api('POST', '/api/payments/orders', { token: org.token, body: { amount: 2000 } })
+    assert.equal(o.status, 201)
+    Object.assign(orders.get(o.data.orderId), { order_status: 'PAID', order_amount: 1 })
+    const before = (await User.findById(org.user._id)).credits
+    const st = await api('GET', `/api/payments/orders/${o.data.orderId}`, { token: org.token })
+    assert.equal(st.data.status, 'failed')
+    assert.equal((await User.findById(org.user._id)).credits, before)
+  })
+
+  test('Vast credit and burn rate for the panel', async () => {
+    const fakeV = { async currentUser() { return { credit: 42.567 } }, async listInstances() { return [] } }
+    setVastClient(fakeV)
+    const r = await api('GET', '/api/admin/gpu/credit?fresh=1', { token: adminToken })
+    assert.equal(r.status, 200)
+    assert.equal(r.data.credit, 42.57)
+    assert.equal((await api('GET', '/api/admin/gpu/credit', { token: org.token })).status, 403)
   })
 })

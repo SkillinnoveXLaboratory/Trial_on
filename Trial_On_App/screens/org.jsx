@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
-import { Alert, FlatList, KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View } from 'react-native'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Alert, AppState, FlatList, Linking, KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View } from 'react-native'
 import { Image } from 'expo-image'
 import * as ImagePicker from 'expo-image-picker'
-import { Camera, Clock, Coins, ImagePlus, Images, Plus, Shirt, Tag, Trash2 } from 'lucide-react-native'
+import { Camera, Clock, Coins, CreditCard, ImagePlus, Images, Phone, Plus, Shirt, Tag, Trash2 } from 'lucide-react-native'
 import { garmentThumb, request } from '../lib/api'
 import { toJpeg } from '../lib/media'
 import { dateTime, money, TX_LABEL } from '../lib/format'
@@ -28,6 +28,36 @@ export function Garments({ token, go, notify, reloadCatalog, navPad }) {
     }
   }, [token])
   useEffect(() => { load() }, [load])
+  useEffect(() => { if (data?.payments?.packs?.length && pack === null) setPack(data.payments.packs[Math.min(1, data.payments.packs.length - 1)]) }, [data, pack])
+
+  // Back from the Cashfree page in the browser: check the order (credits are added as soon as it is paid).
+  const checkOrder = useCallback(async () => {
+    const id = pendingOrder.current
+    if (!id) return
+    try {
+      const o = await request(`/api/payments/orders/${id}`, { token })
+      if (o.status === 'paid') { pendingOrder.current = null; onBalance(o.balance); notify(`Payment received: ${o.credits} credits added`) }
+      else if (o.status === 'failed' || o.status === 'expired') { pendingOrder.current = null; notify('The payment did not go through. No credits were added.') }
+      else notify('Payment not finished yet. If you paid, credits appear within a few minutes.')
+      load()
+    } catch (e) { notify(e.message) }
+  }, [token, onBalance, notify, load])
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', st => { if (st === 'active') checkOrder() })
+    return () => sub.remove()
+  }, [checkOrder])
+
+  const buy = async () => {
+    if (!pack) return
+    const digits = phone.replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '')
+    if (!/^[6-9]\d{9}$/.test(digits)) { notify('Enter your 10-digit mobile number'); return }
+    setPaying(true)
+    try {
+      const o = await request('/api/payments/orders', { method: 'POST', token, body: { amount: pack, phone: digits } })
+      pendingOrder.current = o.orderId
+      await Linking.openURL(o.payUrl)
+    } catch (e) { notify(e.message) } finally { setPaying(false) }
+  }
 
   const toggle = async p => {
     try {
@@ -186,6 +216,10 @@ export function Credits({ token, back, notify, onBalance, user }) {
   const [amount, setAmount] = useState('100')
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
+  const [pack, setPack] = useState(null)
+  const [phone, setPhone] = useState(user?.phone || '')
+  const [paying, setPaying] = useState(false)
+  const pendingOrder = useRef(null)
   const load = useCallback(async () => {
     try {
       setError('')
@@ -229,12 +263,39 @@ export function Credits({ token, back, notify, onBalance, user }) {
         </View>
         {data ? (
           <View style={st.costs}>
-            <View style={st.cost}><T w={800} size={18}>{data.costs.video}</T><T size={11} color={colors.muted}>per live try-on</T></View>
+            {data.costs.livePerHour ? (
+              <>
+                <View style={st.cost}><T w={800} size={18}>{data.costs.livePerHour}</T><T size={11} color={colors.muted}>credits per hour live</T></View>
+                <View style={st.cost}><T w={800} size={18}>{Math.ceil(data.costs.livePerHour / 60)}</T><T size={11} color={colors.muted}>per started minute</T></View>
+              </>
+            ) : <View style={st.cost}><T w={800} size={18}>{data.costs.video}</T><T size={11} color={colors.muted}>per live try-on</T></View>}
           </View>
         ) : null}
         <ErrorBox message={error} onRetry={load} />
 
-        <T w={800} size={17} style={{ marginTop: 22 }}>Request more credits</T>
+        {data?.payments?.enabled && !unlimited ? (
+          <>
+            <T w={800} size={17} style={{ marginTop: 22 }}>Buy credits</T>
+            <T size={12.5} color={colors.muted} style={{ marginTop: 4, lineHeight: 18 }}>Pay with UPI, card or net banking (Cashfree). 1 credit = ₹1. Credits are added as soon as the payment is done.</T>
+            <View style={st.packs}>
+              {data.payments.packs.map(a => {
+                const on = pack === a
+                const hours = data.costs.livePerHour ? a / data.costs.livePerHour : 0
+                return (
+                  <Pressable key={a} onPress={() => setPack(a)} style={[st.pack, on && st.packOn]} accessibilityRole="radio" accessibilityState={{ checked: on }}>
+                    <T w={800} size={18} color={on ? '#fff' : colors.ink}>{money(a)}</T>
+                    <T size={11.5} color={on ? 'rgba(255,255,255,0.7)' : colors.muted}>{a.toLocaleString('en-IN')} credits</T>
+                    {hours ? <T size={11} color={on ? 'rgba(255,255,255,0.6)' : colors.muted} style={{ marginTop: 2 }}>≈ {hours >= 1 ? `${+hours.toFixed(1)} h` : `${Math.round(hours * 60)} min`} live</T> : null}
+                  </Pressable>
+                )
+              })}
+            </View>
+            <Field label="Mobile number (for the receipt)" icon={Phone} value={phone} onChangeText={v => setPhone(v.replace(/[^\d+ ]/g, '').slice(0, 16))} keyboardType="phone-pad" placeholder="98765 43210" />
+            <Btn title={pack ? `Pay ${money(pack)}` : 'Choose a pack'} icon={CreditCard} onPress={buy} busy={paying} disabled={!pack} style={{ marginTop: 14 }} />
+          </>
+        ) : null}
+
+        <T w={800} size={17} style={{ marginTop: 22 }}>{data?.payments?.enabled ? 'Or request credits' : 'Request more credits'}</T>
         <T size={12.5} color={colors.muted} style={{ marginTop: 4, lineHeight: 18 }}>Send a request to the Drape admin. Credits are added to your balance once it is approved.</T>
         <View style={[st.wrap, { marginTop: 12 }]}>
           {AMOUNTS.map(a => <Chip key={a} label={`${a}`} on={amount === String(a)} onPress={() => setAmount(String(a))} />)}
@@ -287,6 +348,9 @@ const st = StyleSheet.create({
   coin: { width: 48, height: 48, borderRadius: 16, backgroundColor: colors.lime, alignItems: 'center', justifyContent: 'center' },
   costs: { flexDirection: 'row', gap: 10, marginTop: 12 },
   cost: { flex: 1, backgroundColor: colors.card, borderRadius: 18, padding: 12, alignItems: 'center' },
+  packs: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 12 },
+  pack: { width: '47.5%', flexGrow: 1, backgroundColor: colors.card, borderRadius: 18, padding: 14, borderWidth: 1.5, borderColor: 'transparent' },
+  packOn: { backgroundColor: colors.ink, borderColor: colors.ink },
   req: { flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: colors.card, borderRadius: 16, padding: 12, marginBottom: 8 },
   tx: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14, borderBottomWidth: 1, borderBottomColor: colors.line },
 })
