@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # WearAct live-streaming test on one rented Vast.ai GPU.
 #
-# Installs WearAct, downloads the 480p streaming weights and starts the official
+# Installs WearAct, downloads the Drape3.6 model from the private VPS and starts the official
 # real-time web studio (live webcam in, try-on video out) in single-GPU mode on port 7997.
 # This is a test bench, not the production worker: run it, measure the FPS, destroy the instance.
 #
@@ -26,9 +26,7 @@ REPO="$ROOT/WearAct"
 VENV="$ROOT/venv"
 LOG="$ROOT/demo.log"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TAE_DIR="$ROOT/taehv"
-# TAEHV pinned to the commit that was tested (taehv.py + TAEW2.2-Super weights).
-TAEHV_COMMIT=9055eee0391548d1787938d040a161cbe396bf98
+# TAEHV pinned to the tested source and TAEW2.2-Super weights.
 TAEHV_PY_SHA=99545f093b36c16297ad182ce18a5dce2ebc98bb611f5e8dfa2dce431ba39ce2
 TAEW_SHA=b1d5304060552b9005a5999a4b94c4454316af01debae9e347715feaeb4a3d0f
 # "[s]treamedit" so pkill/pgrep do not match their own command line.
@@ -71,69 +69,88 @@ export DRAPE_QUANT="${DRAPE_QUANT:-auto}"  # 8-bit DiT: fp8 on RTX 40xx/50xx (ab
 case "$DRAPE_QUANT" in none|"") ;; *) uv pip install -q -p "$PY" torchao || echo "torchao install failed: 8-bit runtime off" ;; esac
 "$PY" -c "import torch; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'gpu', torch.cuda.get_device_name(0))"
 
-say "Weights (Wan2.2-TI2V-5B base + WearAct-480p, about 30 GB the first time)"
-export HF_HUB_ENABLE_HF_TRANSFER=0
-W="$REPO/weights"
-have_weights() { [ -f "$W/WearAct-480p/model.safetensors" ] && { [ -f "$W/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-bf16.pth" ] || [ -f "$W/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-fp8.safetensors" ]; }; }
-drive_copy() {  # the ready 8-bit weights (12.6 GB) from the private Drive copy, if the server offers one
-  [ -n "${DRAPE_SERVER:-}" ] && [ -n "${WORKER_TOKEN:-}" ] && [[ "${VAST_ID:-}" =~ ^[0-9]+$ ]] || return 1
-  local src conf
-  src=$(curl -fsS -m 40 -X POST -H "Content-Type: application/json" -H "X-Worker-Token: $WORKER_TOKEN" \
-        -d "{\"vast_id\": $VAST_ID}" "$DRAPE_SERVER/api/gpu/model-source" 2>/dev/null) || { echo "no Drive copy offered: Hugging Face"; return 1; }
-  command -v rclone >/dev/null || curl -fsSL https://rclone.org/install.sh | bash >/dev/null 2>&1 || { echo "rclone install failed"; return 1; }
-  conf=$(umask 077; mktemp)  # 1-hour read-only token: kept only for this copy, then deleted
-  SRC_JSON="$src" "$PY" -c 'import json, os, sys
-j = json.loads(os.environ["SRC_JSON"])
-tok = json.dumps({"access_token": j["access_token"], "token_type": "Bearer", "expiry": j["expiry"]})
-open(sys.argv[1], "w").write("[d]\ntype = drive\nscope = drive.readonly\nroot_folder_id = %s\ntoken = %s\n" % (j["folder_id"], tok))' "$conf" \
-    || { rm -f "$conf"; return 1; }
-  mkdir -p "$W"
-  rclone --config "$conf" copy d:weights "$W" --transfers 8 --drive-chunk-size 64M --stats 30s --stats-one-line -v 2>&1 \
-    | grep --line-buffered -E "Transferred:|ERROR" || true
-  rm -f "$conf"
-  have_weights && "$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import drape_fp8 as d; sys.exit(0 if d.is_compressed(sys.argv[2]) else 1)' \
-    "$HERE" "$W/WearAct-480p/model.safetensors"
+say "Weights from the private VPS"
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+# Keep this package separate from any older checkpoint already cached on the GPU.
+MODEL_ROOT="$ROOT/drape36"
+W="$MODEL_ROOT/weights"
+CHECKPOINT="$W/drape36_generator/model.safetensors"
+TAE_DIR="$MODEL_ROOT/drape36_decoder"
+VAST_ID="${VAST_ID:-${CONTAINER_ID:-}}"
+if [[ ! "${DRAPE_SERVER:-}" =~ ^https://[a-zA-Z0-9.:-]+/?$ || ! "$VAST_ID" =~ ^[0-9]+$ || -z "${WORKER_TOKEN:-}" ]]; then
+  echo "Error: the VPS download requires an HTTPS DRAPE_SERVER, VAST_ID and WORKER_TOKEN" >&2
+  exit 1
+fi
+mkdir -p "$MODEL_ROOT"
+# Do not leave a token in a URL, a command argument, or an on-disk curl configuration.
+vps_get() {
+  printf 'header = "X-Vast-Id: %s"\nheader = "X-Worker-Token: %s"\n' "$VAST_ID" "$WORKER_TOKEN" |
+    curl -q --config - --fail --silent --show-error --proto '=https' --connect-timeout 20 \
+      --retry 4 --retry-delay 5 --speed-limit 1024 --speed-time 120 "$@"
 }
-if ! have_weights; then
-  say "Weights: copying the ready 8-bit files from Drive"
-  drive_copy && echo "Drive copy done: no download or compression needed" || echo "Drive copy not used: downloading from Hugging Face"
-fi
-if [ ! -f "$W/WearAct-480p/model.safetensors" ] || { [ ! -f "$W/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-bf16.pth" ] && [ ! -f "$W/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-fp8.safetensors" ]; }; then
-  (cd "$REPO" && "$PY" scripts/download_weights.py --hub hf \
-    --base-repo Wan-AI/Wan2.2-TI2V-5B \
-    --model-repo TaobaoTmall-AlgorithmProducts/WearAct-480p \
-    --output ./weights)
-fi
-if [ "${DRAPE_FP8:-1}" = "1" ]; then  # 8-bit copies of the DiT and T5: ~24 GB -> ~14 GB on disk, kept on this machine only
-  say "Compressing weights to 8-bit (first time only)"
-  "$PY" "$HERE/drape_fp8.py" "$W" || echo "8-bit compression failed: running with the full weights"
-fi
-du -sh "$REPO/weights" || true
+BASE="${DRAPE_SERVER%/}/api/gpu/model-files"
+manifest=$(vps_get "$BASE")
+# Reject unexpected paths, incomplete manifests and missing model components before starting.
+files=$(printf '%s' "$manifest" | "$PY" -c '
+import json, re, sys
+files = json.load(sys.stdin)["files"]
+if len(files) != 11:
+    sys.exit("Error: incomplete VPS model manifest")
+for item in files:
+    name, path, size = item["id"], item["path"], item["bytes"]
+    if not re.fullmatch(r"[a-z0-9-]+", name) or not re.fullmatch(r"(weights|drape36_decoder)/[\w./-]+", path) or ".." in path:
+        sys.exit("Error: invalid VPS model path")
+    if not isinstance(size, int) or size < 1:
+        sys.exit("Error: invalid model size")
+    print(name, size, path)
+')
+while read -r id bytes path; do
+  dest="$MODEL_ROOT/$path"
+  mkdir -p "$(dirname "$dest")"
+  if [ -f "$dest" ] && [ "$(stat -c %s "$dest")" = "$bytes" ]; then
+    continue
+  fi
+  say "Weights from VPS: $path"
+  part="$dest.part"
+  if [ ! -f "$part" ] || [ "$(stat -c %s "$part")" != "$bytes" ]; then
+    vps_get --continue-at - --output "$part" "$BASE/$id"
+  fi
+  if [ "$(stat -c %s "$part")" != "$bytes" ]; then
+    echo "Error: incomplete model file: $path" >&2
+    exit 1
+  fi
+  mv -f "$part" "$dest"
+done <<< "$files"
 
+# This package already contains FP8 weights. Use the existing dequantization hooks.
+"$PY" - "$CHECKPOINT" "$W/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-fp8.safetensors" <<'PY'
+import sys
+from safetensors import safe_open
+for path, count in zip(sys.argv[1:], (1131, 411)):
+    with safe_open(path, framework="pt", device="cpu") as model:
+        if len(model.keys()) != count or (model.metadata() or {}).get("drape_fp8") != "1":
+            sys.exit(f"Error: unexpected FP8 checkpoint: {path}")
+        if path == sys.argv[1] and model.metadata().get("model_type") != "Drape_3.6":
+            sys.exit("Error: unexpected generator model type")
+PY
 say "Drape patches (RAM fit, tiny VAE, 30 FPS camera)"
 for f in wearact_patch.py wearact_tiny_vae.py drape_fp8.py; do
   [ -f "$HERE/$f" ] || { echo "missing $HERE/$f: copy it next to live_demo.sh"; exit 1; }
 done
-mkdir -p "$TAE_DIR"
+# Verify the VPS copies before importing the decoder or loading its weights.
+printf '%s  %s\n' "$TAEHV_PY_SHA" "$TAE_DIR/drape36_decoder.py" "$TAEW_SHA" "$TAE_DIR/drape36_decoder_weights.pth" | sha256sum -c -
+cp "$TAE_DIR/drape36_decoder.py" "$TAE_DIR/taehv.py"
 cp "$HERE/wearact_tiny_vae.py" "$TAE_DIR/"
-fetch() {  # fetch <file> <sha256>
-  if ! echo "$2  $TAE_DIR/$1" | sha256sum -c --status 2>/dev/null; then
-    curl -fsSL -o "$TAE_DIR/$1" "https://raw.githubusercontent.com/madebyollin/taehv/$TAEHV_COMMIT/$1"
-    echo "$2  $TAE_DIR/$1" | sha256sum -c --status || { echo "checksum mismatch: $1"; exit 1; }
-  fi
-}
-fetch taehv.py "$TAEHV_PY_SHA"
-fetch taew2_2_super.pth "$TAEW_SHA"
 "$PY" "$HERE/wearact_patch.py" "$REPO"
 
 TINY_ENV=()
 if [ "${DRAPE_TINY_VAE:-1}" = "1" ]; then
-  TINY_ENV=(WAN_TINY_DECODER="$TAE_DIR/taew2_2_super.pth")
+  TINY_ENV=(WAN_TINY_DECODER="$TAE_DIR/drape36_decoder_weights.pth")
   # The tiny encoder smears faces and fabric (sharpness 30.6 -> 23.6 on the test clip; the tiny
   # decoder costs only 29.5 -> 28.4). DRAPE_TINY_ENCODER=0 (or "0" in /root/drape/tiny_encoder, kept across
   # restarts) keeps the full Wan encoder: sharper, a little slower.
   TINY_ENC="${DRAPE_TINY_ENCODER:-$(cat /root/drape/tiny_encoder 2>/dev/null || echo 1)}"  # default 1: tiny encoder, full FPS ("0" = sharper, slower)
-  [ "$TINY_ENC" = "1" ] && TINY_ENV+=(WAN_TINY_ENCODER="$TAE_DIR/taew2_2_super.pth")
+  [ "$TINY_ENC" = "1" ] && TINY_ENV+=(WAN_TINY_ENCODER="$TAE_DIR/drape36_decoder_weights.pth")
 fi
 
 # Generation steps per chunk: 2 = WearAct default (best quality), 1 = fastest (~1.6x, softer).
@@ -153,7 +170,7 @@ pkill -f "$PROC" 2>/dev/null || true
 sleep 2
 cd "$REPO"
 env "${TINY_ENV[@]}" "${STEP_ENV[@]}" WAN_PYTHON="$PY" WAN_REPORT_TIMING=1 \
-  nohup bash demo/run.sh --single-gpu --gpus 0 --weights-dir ./weights >"$LOG" 2>&1 < /dev/null &
+  nohup bash demo/run.sh --single-gpu --gpus 0 --weights-dir "$W" --wan-ckpt "$CHECKPOINT" >"$LOG" 2>&1 < /dev/null &
 echo "$STEPS" > /root/drape/steps_running 2>/dev/null || true
 echo "pid $!  ·  log: $LOG  ·  tiny VAE: ${DRAPE_TINY_VAE:-1} (tiny encoder: ${TINY_ENC:-1})  ·  steps: $STEPS"
 

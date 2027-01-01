@@ -12,12 +12,27 @@ phone (app WebView: https://<api>/live)  ──wss──►  Cloudflare tunnel  
 | File | What it does |
 |---|---|
 | `onstart.sh` | Vast on-start script (the server passes its URL when renting). Downloads the files below from GitHub, starts the worker, then installs and starts the studio. |
-| `live_demo.sh` | Installs WearAct + weights (first boot ~15 min), applies the patches, starts the studio on 127.0.0.1:7997. Can also be run by hand on any GPU. |
+| `live_demo.sh` | Installs WearAct, fetches Drape3.6 weights from the authenticated VPS API, applies the patches and starts the studio on 127.0.0.1:7997. |
 | `wearact_patch.py` | Patches WearAct: fits 31 GB RAM machines, swaps in the tiny VAE, 30 FPS camera, no recording of customer streams. |
 | `wearact_tiny_vae.py` | Streaming TAEW2.2 encoder/decoder (about 8 → 22+ FPS on an RTX 5090). |
-| `drape_fp8.py` | Stores the WearAct DiT and the T5 text encoder in 8 bits on the GPU machine (weights about 24 GB → 14 GB on disk). The copies are never uploaded (WearAct is CC BY-NC-ND). `DRAPE_FP8=0` skips it. |
+| `drape_fp8.py` | Loads the existing FP8 generator and text encoder and handles runtime quantization. |
 | `worker.py` | Control process: Cloudflare quick tunnel (https for phone cameras), `/heartbeat` for the server, `/ws` proxy that only lets signed sessions through, self-stop if the server goes silent. |
 | `rtc.py` | WebRTC live video (optional, needs `aiortc`): H.264 camera in and try-on out through the TURN relay on the VPS (`vps/setup_turn.sh`), JSON on a data channel, paced output so WearAct's chunks play smoothly. The server's `/api/live/:id/rtc` forwards the phone's offer to the worker's `/rtc/offer`. Off unless `TURN_URLS` + `TURN_SECRET` are set on the server; the WebSocket route is the fallback. |
+
+## VPS model access
+
+The API reads the 11 runtime files from `/home/drape.skillinnovex.in/Model` or `MODEL_DIR`. Run
+`node server.js check-model` as the API's service user to check file access and exact sizes without starting the server.
+The API logs the same check at startup. Keep the model directory outside the public web root.
+
+The worker uses `DRAPE_SERVER` (HTTPS), `VAST_ID` or `CONTAINER_ID`, and `WORKER_TOKEN` to fetch
+`/api/gpu/model-files` and its allowlisted files. Interrupted transfers resume with HTTP Range.
+The worker caches the model under `/root/wearact_live/drape36` and stops setup on a failed download.
+The model's source and license are documented in [WearAct-480p](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p#license).
+
+Deploy the API first and publish the updated worker scripts at the configured startup source.
+The default is the `gpu_worker` directory on the GitHub `main` branch. Confirm the loaded checkpoint in
+`/root/wearact_live/demo.log` under `[wan] checkpoint`.
 
 ## How the server manages GPUs
 

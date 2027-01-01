@@ -2,6 +2,7 @@
 // The whole server is this one file.
 //   Start:        npm start                  (node server.js)
 //   First admin:  npm run create-admin -- --email you@company.com --name "Your Name"
+//   Model access: node server.js check-model
 //   Tests:        npm test                   (tests/server.test.js in the repo root)
 //
 // The tests import this file with DRAPE_NO_START=1 so it does not start.
@@ -25,6 +26,9 @@
  * VAST_API_KEY=
  * # Shared secret between this server and the GPU worker, 24+ random characters
  * WORKER_TOKEN=
+ * # HTTPS API origin for rented GPUs and the private model directory on the VPS
+ * PUBLIC_URL=https://drape.skillinnovex.in
+ * MODEL_DIR=/home/drape.skillinnovex.in/Model
  * # GPU manager check interval in ms (default 15000)
  * GPU_TICK_MS=15000
  * # WebRTC live video through the TURN relay on the VPS (vps/setup_turn.sh). Leave empty to keep it off.
@@ -43,6 +47,8 @@
  */
 import crypto from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { open, realpath } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import readline from 'node:readline'
 import bcrypt from 'bcryptjs'
 import cors from 'cors'
@@ -82,6 +88,7 @@ const config = {
   vastKey: env.VAST_API_KEY || '',
   vastBase: (env.VAST_BASE_URL || 'https://console.vast.ai').replace(/\/+$/, ''),
   workerToken: env.WORKER_TOKEN || '',
+  modelDir: resolve(env.MODEL_DIR || '/home/drape.skillinnovex.in/Model'),
   gpuTickMs: num(env.GPU_TICK_MS, 15000),
 
   // WebRTC live video through our TURN relay (coturn on the VPS, `use-auth-secret`). Both unset: WebRTC off.
@@ -965,7 +972,7 @@ function rentBody(g, label) {
     `-e WORKER_PORT=${g.workerPort}`,
     `-e WORKER_TOKEN=${config.workerToken}`,
     `-e IDLE_STOP_MINUTES=${Math.max(10, g.idleMinutes + 10)}`,
-    ...(config.publicUrl ? [`-e DRAPE_SERVER=${config.publicUrl}`] : []),
+    `-e DRAPE_SERVER=${config.publicUrl || 'https://drape.skillinnovex.in'}`,
   ].join(' ')
   return {
     ...(g.templateHash ? { template_hash_id: g.templateHash } : {}),
@@ -2150,8 +2157,74 @@ liveRoutes.post('/gpu/worker', async (req, res) => {
   res.json(out)
 })
 
-// Where a starting GPU copies its 8-bit weights from: the Drive folder and a 1-hour read-only token.
-// 404 when not configured (the GPU then downloads from Hugging Face and compresses, as before).
+// Only these runtime files are served. The original checkpoint backup and setup scripts stay on the VPS.
+const modelFiles = [
+  { id: 'decoder-weights', path: 'drape36_decoder/drape36_decoder_weights.pth', bytes: 41011171 },
+  { id: 'decoder', path: 'drape36_decoder/drape36_decoder.py', bytes: 26475 },
+  { id: 'generator-config', path: 'weights/drape36_generator/config.json', bytes: 414 },
+  { id: 'generator', path: 'weights/drape36_generator/model.safetensors', bytes: 5008066976 },
+  { id: 'wan-config', path: 'weights/Wan2.2-TI2V-5B/config.json', bytes: 251 },
+  { id: 'encoder', path: 'weights/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-fp8.safetensors', bytes: 5686160368 },
+  { id: 'vae', path: 'weights/Wan2.2-TI2V-5B/Wan2.2_VAE.pth', bytes: 2818839170 },
+  { id: 'special-tokens', path: 'weights/Wan2.2-TI2V-5B/google/umt5-xxl/special_tokens_map.json', bytes: 6623 },
+  { id: 'spiece', path: 'weights/Wan2.2-TI2V-5B/google/umt5-xxl/spiece.model', bytes: 4548313 },
+  { id: 'tokenizer-config', path: 'weights/Wan2.2-TI2V-5B/google/umt5-xxl/tokenizer_config.json', bytes: 61728 },
+  { id: 'tokenizer', path: 'weights/Wan2.2-TI2V-5B/google/umt5-xxl/tokenizer.json', bytes: 16837417 },
+]
+
+async function checkModelFile(file) {
+  const path = join(config.modelDir, file.path)
+  if (await realpath(path) !== path) throw new Error('unexpected symlink')
+  const handle = await open(path, 'r')
+  try {
+    const info = await handle.stat()
+    if (!info.isFile() || info.size !== file.bytes) throw new Error(`expected ${file.bytes} bytes, found ${info.size}`)
+  } finally {
+    await handle.close()
+  }
+  return path
+}
+
+async function checkModelAccess() {
+  const failures = []
+  for (const file of modelFiles) {
+    try {
+      await checkModelFile(file)
+    } catch (err) {
+      failures.push(`${file.path}: ${err.code || err.message}`)
+    }
+  }
+  if (failures.length) console.error(`[model] Cannot serve ${config.modelDir}: ${failures.join(', ')}`)
+  else console.log(`[model] All ${modelFiles.length} runtime files readable in ${config.modelDir}`)
+  return failures.length === 0
+}
+
+liveRoutes.use('/gpu/model-files', async (req, res, next) => {
+  const vastId = Number(req.get('x-vast-id'))
+  const srv = Number.isSafeInteger(vastId) && vastId > 0 ? await workerByKey(vastId, req.get('x-worker-token')) : null
+  if (!srv || !srv.enabled) throw httpError(401, 'Unknown GPU or wrong key')
+  res.set('Cache-Control', 'private, no-store')
+  next()
+})
+
+liveRoutes.get('/gpu/model-files', async (_req, res) => {
+  if (!await checkModelAccess()) throw httpError(503, 'VPS model files unavailable. Check the server log.')
+  res.json({ files: modelFiles })
+})
+
+liveRoutes.get('/gpu/model-files/:id', async (req, res, next) => {
+  const file = modelFiles.find(f => f.id === req.params.id)
+  if (!file) throw httpError(404, 'Unknown model file')
+  const path = await checkModelFile(file).catch(() => {
+    throw httpError(503, 'VPS model file unavailable')
+  })
+  // Express streams the file and handles Range requests for interrupted multi-GB transfers.
+  res.sendFile(path, { cacheControl: false, acceptRanges: true }, err => {
+    if (err && !res.destroyed) next(err)
+  })
+})
+
+// Legacy Drive endpoint for older workers. Current workers use only the VPS model files above.
 liveRoutes.post('/gpu/model-source', rateLimit({ windowMs: 60_000, max: 6 }), async (req, res) => {
   const vastId = Number(req.body?.vast_id)
   const srv = Number.isSafeInteger(vastId) && vastId > 0 ? await workerByKey(vastId, req.get('x-worker-token')) : null
@@ -4419,6 +4492,7 @@ async function createAdmin() {
 
 async function start() {
   assertConfig()
+  await checkModelAccess()
   mongoose.set('strictQuery', true)
   await mongoose.connect(config.mongoUri, { serverSelectionTimeoutMS: 15000 })
   if (await migrateSettings()) console.log('Settings moved to the live RTX 5090 GPU profile')
@@ -4445,11 +4519,12 @@ async function start() {
   process.on('unhandledRejection', e => console.error('[unhandledRejection]', e))
 }
 
-// Always starts (node server.js, npm start, pm2 ...). Only the tests set DRAPE_NO_START=1 before importing.
+// Start the API unless a maintenance command or the test harness is running.
 console.log(`[drape] server.js loaded (node ${process.version})`)
 const isMain = process.env.DRAPE_NO_START !== '1'
 if (isMain) {
   if (process.argv[2] === 'create-admin') await createAdmin()
+  else if (process.argv[2] === 'check-model') process.exitCode = await checkModelAccess() ? 0 : 1
   else await start()
 }
 

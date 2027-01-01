@@ -1,12 +1,12 @@
 #!/bin/bash
 # Vast.ai on-start script for the Drape live GPU. Runs on every start of the instance.
-#  * First boot (~15 min): installs WearAct + the Drape speed patches, downloads ~23 GB of weights.
+#  * First boot: installs WearAct + the Drape speed patches, downloads ~13.6 GB from the VPS.
 #  * Later starts (after Stop): everything is on the disk, only the model loads (~2.5 min).
 # Starts two things:
 #  1. worker.py   control process on WORKER_PORT: HTTPS tunnel, readiness, signed /ws proxy, self-stop
 #  2. live_demo.sh  the WearAct live studio on 127.0.0.1:7997 (tiny VAE, 30 FPS, ~22-28 FPS on an RTX 5090)
 # Needs these env vars (the Drape server sets them when it rents a GPU):
-#   WORKER_TOKEN (24+ chars), WORKER_PORT (default 8000), IDLE_STOP_MINUTES
+#   WORKER_TOKEN (24+ chars), DRAPE_SERVER (HTTPS), VAST_ID or CONTAINER_ID, WORKER_PORT, IDLE_STOP_MINUTES
 set -u
 D=/root/drape
 mkdir -p "$D"
@@ -49,14 +49,24 @@ if ! command -v uv >/dev/null; then curl -LsSf https://astral.sh/uv/install.sh |
 export PATH="$HOME/.local/bin:$PATH"
 
 for f in live_demo.sh wearact_patch.py wearact_tiny_vae.py drape_fp8.py worker.py; do
-  if curl -fsSL "$SRC/$f" -o "$D/$f.new"; then mv "$D/$f.new" "$D/$f"; else echo "download failed: $f"; fi
+  if curl -fsSL "$SRC/$f" -o "$D/$f.new"; then
+    mv "$D/$f.new" "$D/$f"
+  elif [ "$f" = live_demo.sh ]; then
+    echo "Error: could not fetch the current model startup script"
+    exit 1
+  else
+    echo "download failed: $f"
+  fi
   [ -f "$D/$f" ] || { echo "missing $f, giving up"; exit 1; }
 done
 # optional: WebRTC live video (the worker runs without it)
 curl -fsSL "$SRC/rtc.py" -o "$D/rtc.py.new" && mv "$D/rtc.py.new" "$D/rtc.py" || echo "rtc.py not downloaded: WebRTC off"
-# Real-ESRGAN sharpening of every live frame: on by default (strength 0.5; "0" in $D/sr turns it off)
+# Use optional sharpening only when both of its weights are already on the GPU.
 curl -fsSL "$SRC/drape_sr.py" -o "$D/drape_sr.py.new" && mv "$D/drape_sr.py.new" "$D/drape_sr.py" || echo "drape_sr.py not downloaded: frames not sharpened"
 [ -f "$D/sr" ] || echo 0.5 > "$D/sr"
+if [ ! -f "$D/sr_weights/realesr-general-x4v3.pth" ] || [ ! -f "$D/sr_weights/realesr-general-wdn-x4v3.pth" ]; then
+  export DRAPE_SR=0
+fi
 
 if [ ! -x "$D/cloudflared" ]; then
   curl -fsSL -o "$D/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \

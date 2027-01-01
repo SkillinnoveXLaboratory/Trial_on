@@ -252,8 +252,8 @@ def push_loop():
 
 # ---------------------------------------------------------------- install progress (shown in the Admin Panel)
 STAGE_FILE = os.environ.get("DRAPE_STAGE_FILE", "/root/drape/stage")
-WEIGHTS_DIR = "/root/wearact_live/WearAct/weights"
-WEIGHTS_GB = 30.0  # Wan2.2-TI2V-5B base + WearAct-480p, about 30 GB in total
+WEIGHTS_DIR = "/root/wearact_live/drape36"
+WEIGHTS_GB = 13.58  # Drape3.6 FP8 generator, text encoder, Wan VAE and decoder
 STAGES = [  # (start of the stage text written by live_demo.sh, percent when it begins)
     ("GPU", 2), ("System packages", 4), ("Python", 7), ("WearAct code", 10), ("PyTorch", 13),
     ("Weights", 25), ("Drape patches", 88), ("Starting", 92), ("Waiting", 94), ("READY", 99),
@@ -290,7 +290,7 @@ def setup_info() -> dict:
     if stage.startswith("Weights"):
         gb = dir_gb(WEIGHTS_DIR)
         percent = 25 + int(min(1.0, gb / WEIGHTS_GB) * 62)
-        stage = f"Downloading the model: {gb:.1f} of ~{WEIGHTS_GB:.0f} GB"
+        stage = f"Downloading from VPS: {gb:.1f} of {WEIGHTS_GB:.1f} GB"
     elif stage.startswith("Waiting") or stage.startswith("READY"):
         stage = "Loading the model on the GPU"
     elif stage.startswith("PyTorch"):
