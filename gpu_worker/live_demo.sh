@@ -187,17 +187,21 @@ done
 # Verify the VPS copies before importing the decoder or loading its weights.
 printf '%s  %s\n' "$TAEHV_PY_SHA" "$TAE_DIR/drape36_decoder.py" "$TAEW_SHA" "$TAE_DIR/drape36_decoder_weights.pth" | sha256sum -c -
 cp "$TAE_DIR/drape36_decoder.py" "$TAE_DIR/taehv.py"
+# TAEHV picks its layout from the weight file NAME ("taew2_2" + "_super" = TAEW2.2-Super). Under any other
+# name it builds the wrong decoder and fails with KeyError: 'decoder.13.conv.weight'.
+TAE_WEIGHTS="$TAE_DIR/taew2_2_super.pth"
+ln -sf drape36_decoder_weights.pth "$TAE_WEIGHTS"
 cp "$HERE/wearact_tiny_vae.py" "$TAE_DIR/"
 "$PY" "$HERE/wearact_patch.py" "$REPO"
 
 TINY_ENV=()
 if [ "${DRAPE_TINY_VAE:-1}" = "1" ]; then
-  TINY_ENV=(WAN_TINY_DECODER="$TAE_DIR/drape36_decoder_weights.pth")
+  TINY_ENV=(WAN_TINY_DECODER="$TAE_WEIGHTS")
   # The tiny encoder smears faces and fabric (sharpness 30.6 -> 23.6 on the test clip; the tiny
   # decoder costs only 29.5 -> 28.4). DRAPE_TINY_ENCODER=0 (or "0" in /root/drape/tiny_encoder, kept across
   # restarts) keeps the full Wan encoder: sharper, a little slower.
   TINY_ENC="${DRAPE_TINY_ENCODER:-$(cat /root/drape/tiny_encoder 2>/dev/null || echo 1)}"  # default 1: tiny encoder, full FPS ("0" = sharper, slower)
-  [ "$TINY_ENC" = "1" ] && TINY_ENV+=(WAN_TINY_ENCODER="$TAE_DIR/drape36_decoder_weights.pth")
+  [ "$TINY_ENC" = "1" ] && TINY_ENV+=(WAN_TINY_ENCODER="$TAE_WEIGHTS")
 fi
 
 # Generation steps per chunk: 2 = WearAct default (best quality), 1 = fastest (~1.6x, softer).
