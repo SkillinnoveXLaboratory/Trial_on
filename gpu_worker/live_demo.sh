@@ -104,23 +104,70 @@ for item in files:
         sys.exit("Error: invalid model size")
     print(name, size, path)
 ')
+# Parallel download: every file at once, and the big files split into 256 MB byte ranges, about
+# DRAPE_DL_JOBS (default 16) connections together. One connection from a single VPS is usually far
+# below its real bandwidth. Each range resumes where it stopped; a finished file is never fetched again.
+DL_JOBS="${DRAPE_DL_JOBS:-16}"; [[ "$DL_JOBS" =~ ^[0-9]+$ ]] && [ "$DL_JOBS" -ge 1 ] && [ "$DL_JOBS" -le 64 ] || DL_JOBS=16
+CHUNK=$((256 * 1024 * 1024))
+# fetch_range <id> <start> <end> <out>: appends the missing tail of one byte range, own retries (no duplicate bytes).
+fetch_range() {
+  local id="$1" a="$2" b="$3" out="$4" want=$(( $3 - $2 + 1 )) have try
+  for try in 1 2 3 4 5 6; do
+    have=$(stat -c %s "$out" 2>/dev/null || echo 0)
+    [ "$have" -eq "$want" ] && return 0
+    [ "$have" -gt "$want" ] && rm -f "$out" && have=0
+    printf 'header = "X-Vast-Id: %s"\nheader = "X-Worker-Token: %s"\n' "$VAST_ID" "$WORKER_TOKEN" |
+      curl -q --config - --fail --silent --show-error --proto '=https' --connect-timeout 20 \
+        --speed-limit 1024 --speed-time 120 --range "$((a + have))-$b" "$BASE/$id" >> "$out" || sleep $((try * 3))
+  done
+  [ "$(stat -c %s "$out" 2>/dev/null || echo 0)" -eq "$want" ]
+}
+# If the VPS (or its proxy) ignores byte ranges, fall back to one whole-file connection per file.
+probe_id=$(printf '%s\n' "$files" | sort -k2 -n | head -1 | cut -d' ' -f1)
+probe=$(printf 'header = "X-Vast-Id: %s"\nheader = "X-Worker-Token: %s"\n' "$VAST_ID" "$WORKER_TOKEN" |
+  curl -q --config - --fail --silent --proto '=https' --connect-timeout 20 --range 0-0 "$BASE/$probe_id" | wc -c) || probe=0
+if [ "$probe" != 1 ]; then echo "VPS does not serve byte ranges: one connection per file"; CHUNK=$((1 << 40)); fi
+declare -a TASKS=() BIG=()
 while read -r id bytes path; do
   dest="$MODEL_ROOT/$path"
   mkdir -p "$(dirname "$dest")"
   if [ -f "$dest" ] && [ "$(stat -c %s "$dest")" = "$bytes" ]; then
     continue
   fi
-  say "Weights from VPS: $path"
-  part="$dest.part"
-  if [ ! -f "$part" ] || [ "$(stat -c %s "$part")" != "$bytes" ]; then
-    vps_get --continue-at - --output "$part" "$BASE/$id"
-  fi
-  if [ "$(stat -c %s "$part")" != "$bytes" ]; then
-    echo "Error: incomplete model file: $path" >&2
-    exit 1
-  fi
-  mv -f "$part" "$dest"
+  n=$(( (bytes + CHUNK - 1) / CHUNK ))
+  for ((i = 0; i < n; i++)); do
+    a=$((i * CHUNK)); b=$(( (i + 1) * CHUNK - 1 )); [ "$b" -ge "$bytes" ] && b=$((bytes - 1))
+    TASKS+=("$id $a $b $dest.part$i")
+  done
+  BIG+=("$id $bytes $n $dest")
 done <<< "$files"
+if [ ${#TASKS[@]} -gt 0 ]; then
+  say "Weights from VPS: ${#BIG[@]} files, ${#TASKS[@]} parts, $DL_JOBS at a time"
+  t0=$(date +%s)
+  running=0; failed=0
+  for t in "${TASKS[@]}"; do
+    read -r id a b out <<< "$t"
+    fetch_range "$id" "$a" "$b" "$out" &
+    running=$((running + 1))
+    if [ "$running" -ge "$DL_JOBS" ]; then wait -n || failed=1; running=$((running - 1)); fi
+  done
+  while [ "$running" -gt 0 ]; do wait -n || failed=1; running=$((running - 1)); done
+  [ "$failed" = 0 ] || { echo "Error: some model parts did not download (run again: finished parts are kept)" >&2; exit 1; }
+  # Join the parts in order, then check the exact size.
+  for f in "${BIG[@]}"; do
+    read -r id bytes n dest <<< "$f"
+    : > "$dest.part"
+    for ((i = 0; i < n; i++)); do cat "$dest.part$i" >> "$dest.part" && rm -f "$dest.part$i"; done
+    if [ "$(stat -c %s "$dest.part")" != "$bytes" ]; then
+      rm -f "$dest.part"
+      echo "Error: incomplete model file: $dest" >&2
+      exit 1
+    fi
+    mv -f "$dest.part" "$dest"
+  done
+  secs=$(( $(date +%s) - t0 )); [ "$secs" -ge 1 ] || secs=1
+  echo "Model downloaded in ${secs}s"
+fi
 
 # This package already contains FP8 weights. Use the existing dequantization hooks.
 "$PY" - "$CHECKPOINT" "$W/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-fp8.safetensors" <<'PY'
