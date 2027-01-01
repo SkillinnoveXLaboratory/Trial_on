@@ -1233,7 +1233,7 @@ function workerKey(srv) {
 function progressOf(j, ready) {
   if (ready) return { setupStage: 'Ready', setupPercent: 100, setupTries: 0 }
   const p = j?.setup || {}
-  return { setupStage: String(p.stage || (j?.loading ? 'Loading the model' : '')).slice(0, 120), setupPercent: Math.max(0, Math.min(99, Math.round(Number(p.percent) || 0))) }
+  return { setupStage: String(p.stage || (j?.loading ? 'Loading the model' : '')).slice(0, 250), setupPercent: Math.max(0, Math.min(99, Math.round(Number(p.percent) || 0))) }
 }
 // Stamps setupProgressAt when the worker's stage text (it carries the GB count) or percent changed.
 function withProgressStamp(srv, upd) {
@@ -2289,7 +2289,7 @@ liveRoutes.get('/gpu/model-files/:id', async (req, res, next) => {
   })
   // Express streams the file and handles Range requests for interrupted multi-GB transfers.
   res.sendFile(path, { cacheControl: false, acceptRanges: true }, err => {
-    if (err && !res.destroyed) next(err)
+    if (err && !res.headersSent) next(err) // a GPU that drops a multi-GB download mid-file is not a server error
   })
 })
 
@@ -3698,6 +3698,7 @@ function createApp() {
 
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, _next) => {
+    if (res.headersSent) return res.end() // the response was already streaming (a download cut off half way)
     if (err.type === 'entity.too.large') return res.status(413).json({ error: 'The upload is too large' })
     if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON body' })
     if (err.name === 'ValidationError') return res.status(400).json({ error: Object.values(err.errors)[0]?.message || 'Invalid data' })

@@ -281,7 +281,7 @@ def setup_info() -> dict:
     except OSError:
         stage = "Installing"
     if stage.startswith("Setup failed"):
-        _progress["at"], _progress["value"] = time.time(), {"stage": stage[:100], "percent": 0}
+        _progress["at"], _progress["value"] = time.time(), {"stage": stage[:240], "percent": 0}
         return _progress["value"]
     percent = 1
     for prefix, pct in STAGES:

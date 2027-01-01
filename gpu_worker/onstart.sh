@@ -90,5 +90,12 @@ rc=$?
 echo "studio script finished with $rc at $(date)"
 # Show the failure in the Admin Panel instead of a progress bar that never moves.
 if [ "$rc" -ne 0 ]; then
-  printf "Setup failed: %s" "$(grep -E 'Error|error:|failed|missing' "$D/onstart.log" | tail -n 1 | cut -c1-90)" > "$D/stage"
+  # The real cause: the last Python exception in the studio log ("Application startup failed" is only
+  # uvicorn's summary), else the last error line of this script, else its last line.
+  why=$(grep -E '^[A-Za-z_.]*(Error|Exception)(: |$)' /root/wearact_live/demo.log 2>/dev/null | tail -n 1)
+  [ -n "$why" ] || why=$(grep -E 'Error|error:|failed|missing' "$D/onstart.log" | grep -v 'studio script finished' | tail -n 1)
+  [ -n "$why" ] || why=$(grep -v -E '^[[:space:]]*$' "$D/onstart.log" | grep -v 'studio script finished' | tail -n 1)
+  printf "Setup failed: %s" "$(printf '%s' "$why" | tr -d '\r' | cut -c1-220)" > "$D/stage"
+  # keep the studio log's last lines next to the worker log for SSH checks
+  tail -n 60 /root/wearact_live/demo.log > "$D/last_error.log" 2>/dev/null || true
 fi
