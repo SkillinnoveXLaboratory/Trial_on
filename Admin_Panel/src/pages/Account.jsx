@@ -1,8 +1,10 @@
 import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useApi } from "../lib/hooks";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { ROLE_LABEL, dateTime } from "../lib/format";
-import { Avatar, Card, DetailList, Field, PageHeader, useToast } from "../components/ui";
+import { Avatar, Badge, Card, DetailList, Field, PageHeader, useToast } from "../components/ui";
 
 export default function Account() {
   const { admin, replaceSession, signOut } = useAuth();
@@ -58,6 +60,7 @@ export default function Account() {
               <div className="sm:col-span-2"><button type="submit" className="btn-primary" disabled={name.trim().length < 2 || busy === "profile"}>{busy === "profile" && <i className="fa-solid fa-circle-notch fa-spin" />}Save profile</button></div>
             </form>
           </Card>
+          <VastKeyCard />
           <Card title="Change password">
             <form onSubmit={changePassword} className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <Field label="Current password"><input className="input" type="password" autoComplete="current-password" value={cur} onChange={(e) => setCur(e.target.value)} /></Field>
@@ -68,5 +71,62 @@ export default function Account() {
         </div>
       </div>
     </>
+  );
+}
+
+// Vast.ai API key: the server keeps it encrypted; this card only sees where it comes from and its last 4 characters.
+function VastKeyCard() {
+  const toast = useToast();
+  const qc = useQueryClient();
+  const { data, refetch } = useApi("/admin/gpu/key");
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState("");
+  const [blocked, setBlocked] = useState("");
+  const valid = /^[A-Za-z0-9_-]{20,128}$/.test(key.trim());
+  const done = () => { refetch(); qc.invalidateQueries({ queryKey: ["/admin/gpu/overview"] }); qc.invalidateQueries({ queryKey: ["/admin/gpu/credit"] }); };
+
+  const save = async (force = false) => {
+    setBusy("save");
+    try {
+      const out = await api("/admin/gpu/key", { method: "PUT", body: { key: key.trim(), force } });
+      setKey(""); setBlocked("");
+      toast(out.unchanged ? "That key is already in use" : `Vast key saved${out.credit != null ? ` · credit $${out.credit}` : ""}`);
+      done();
+    } catch (err) {
+      if (err.code === "GPUS_ACTIVE") setBlocked(err.message); else toast(err.message, "error");
+    } finally { setBusy(""); }
+  };
+  const useEnv = async () => {
+    setBusy("env");
+    try { await api("/admin/gpu/key", { method: "DELETE" }); toast("Now using the key from the server .env"); done(); }
+    catch (err) { toast(err.message, "error"); } finally { setBusy(""); }
+  };
+
+  const source = data?.source;
+  const status = !data ? null
+    : data.broken ? <Badge tone="rose">Saved key can’t be read, enter it again</Badge>
+    : source === "panel" ? <Badge tone="green">Set here · ends in {data.hint}</Badge>
+    : source === "env" ? <Badge tone="blue">From server .env · ends in {data.hint}</Badge>
+    : <Badge tone="amber">Not set</Badge>;
+
+  return (
+    <Card title="Vast.ai account" subtitle="The API key used to rent, start and destroy GPUs" actions={status}>
+      <form onSubmit={(e) => { e.preventDefault(); save(false); }} className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <Field label={data?.set ? "New API key" : "API key"} hint="Vast → Account → Keys. Checked with Vast before saving." className="sm:col-span-2">
+          <input className="input font-mono" type="password" autoComplete="off" spellCheck={false} placeholder={data?.set ? "•••• " + data.hint : "Paste the key"} value={key} onChange={(e) => { setKey(e.target.value); setBlocked(""); }} />
+        </Field>
+        {blocked && (
+          <div className="sm:col-span-2 rounded-lg bg-amber-50 ring-1 ring-amber-200 p-3 text-sm text-amber-800">
+            <p className="font-medium"><i className="fa-solid fa-triangle-exclamation" /> {blocked}</p>
+            <button type="button" className="btn-light mt-2" disabled={busy === "save"} onClick={() => save(true)}>Switch anyway</button>
+          </div>
+        )}
+        <div className="sm:col-span-2 flex flex-wrap gap-2">
+          <button type="submit" className="btn-primary" disabled={!valid || !!busy}>{busy === "save" && <i className="fa-solid fa-circle-notch fa-spin" />}{data?.set ? "Change key" : "Save key"}</button>
+          {source === "panel" && data?.envSet && <button type="button" className="btn-light" disabled={!!busy} onClick={useEnv}>Use the server .env key</button>}
+          {source === "panel" && !data?.envSet && <button type="button" className="btn-light" disabled={!!busy} onClick={useEnv}>Remove key</button>}
+        </div>
+      </form>
+    </Card>
   );
 }

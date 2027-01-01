@@ -393,6 +393,10 @@ const settingsSchema = new Schema({
     secretEnc: { type: String, default: '' },
     packs: { type: [Number], default: [500, 2000, 5000, 10000] },
   },
+  // Vast.ai API key set from the Admin Panel (encrypted). Empty = use VAST_API_KEY from the server .env.
+  vast: {
+    keyEnc: { type: String, default: '' },
+  },
   gpu: {
     power: { type: String, enum: ['auto', 'on', 'off'], default: 'auto' }, // master switch
     autoStart: { type: Boolean, default: true },
@@ -467,6 +471,7 @@ async function getSettings({ fresh = false } = {}) {
   if (!fresh && cached && Date.now() - cachedAt < 10_000) return cached
   let s = await Settings.findById('global').lean()
   if (!s) s = (await Settings.create({ _id: 'global' })).toObject()
+  panelVastKey = s.vast?.keyEnc ? unseal(s.vast.keyEnc) : ''
   cached = s
   cachedAt = Date.now()
   return s
@@ -830,13 +835,16 @@ class VastClient {
 
 let override = null
 let client = null
+let panelVastKey = '' // from Settings.vast.keyEnc, loaded with the settings; wins over VAST_API_KEY
+const vastKey = () => panelVastKey || config.vastKey
 function vast() {
   if (override) return override
-  if (!config.vastKey) throw httpError(503, 'VAST_API_KEY is not set on the server.', 'VAST_NOT_CONFIGURED')
-  if (!client) client = new VastClient(config.vastKey, config.vastBase)
+  const key = vastKey()
+  if (!key) throw httpError(503, 'No Vast.ai API key. Add it in Admin Panel → My account.', 'VAST_NOT_CONFIGURED')
+  if (!client || client.key !== key) client = new VastClient(key, config.vastBase)
   return client
 }
-const vastConfigured = () => !!override || !!config.vastKey
+const vastConfigured = () => !!override || !!vastKey()
 function setVastClient(fake) { override = fake } // tests only
 
 /* ---------- offer search ---------- */
@@ -2924,6 +2932,8 @@ const TIME = /^([01]\d|2[0-3]):[0-5]\d$/
 function settingsView(s) {
   const { secretEnc, ...pay } = s.payments || {}
   const secret = secretEnc ? unseal(secretEnc) : ''
+  const { vast: _vast, ...rest } = s
+  s = rest
   return { ...s, payments: { ...pay, secretSet: !!secret, secretHint: secret ? secret.slice(-4) : '', secretBroken: !!secretEnc && !secret } }
 }
 adminRoutes.put('/settings', async (req, res) => {
@@ -3147,6 +3157,53 @@ gpuAdminRoutes.get('/credit', async (req, res) => {
   res.json({ configured: vastConfigured(), ...(credit || {}), burnPerHour: Math.round(burn * 1000) / 1000, hoursLeft: credit?.credit != null && burn > 0 ? Math.round((credit.credit / burn) * 10) / 10 : null })
 })
 
+/* ---------- Vast.ai API key (Admin Panel → My account) ----------
+ * Stored encrypted in Settings; the panel only ever sees where the key comes from and its last 4 characters.
+ * Changing to another Vast account is refused while GPUs are still rented (they belong to the old account
+ * and would keep billing there unseen), unless force is sent. */
+function vastKeyView() {
+  const source = panelVastKey ? 'panel' : config.vastKey ? 'env' : 'none'
+  const key = vastKey()
+  return { source, set: !!key, hint: key ? key.slice(-4) : '', envSet: !!config.vastKey }
+}
+gpuAdminRoutes.get('/key', async (_req, res) => {
+  await getSettings({ fresh: true })
+  const broken = !!(cached?.vast?.keyEnc) && !panelVastKey
+  res.json({ ...vastKeyView(), broken })
+})
+gpuAdminRoutes.put('/key', async (req, res) => {
+  const key = str(req.body?.key, 200)
+  if (!/^[A-Za-z0-9_-]{20,128}$/.test(key)) throw httpError(400, 'That does not look like a Vast.ai API key (copy it from Vast → Account → Keys)')
+  if (key === vastKey()) return res.json({ ...vastKeyView(), unchanged: true })
+  const active = await GpuServer.countDocuments({ lastStatus: { $ne: 'destroyed' } })
+  if (active && vastKey() && req.body?.force !== true) {
+    throw httpError(409, `${active} GPU${active > 1 ? 's are' : ' is'} still rented on the current Vast account. Destroy ${active > 1 ? 'them' : 'it'} on the GPU page first, or they keep billing on the old account.`, 'GPUS_ACTIVE')
+  }
+  let user = null
+  if (!override) {
+    try { user = await new VastClient(key, config.vastBase).currentUser() } catch (e) {
+      throw httpError(400, `Vast.ai did not accept this key: ${e.message}`, 'VAST_KEY_BAD')
+    }
+  }
+  await Settings.updateOne({ _id: 'global' }, { $set: { 'vast.keyEnc': seal(key) } }, { upsert: true })
+  clearSettingsCache()
+  panelVastKey = key
+  client = null
+  creditCache = { at: 0, value: null }
+  await audit(req, 'vast.key', 'global', { hint: key.slice(-4), forced: !!active })
+  const credit = Number(user?.credit ?? user?.balance)
+  res.json({ ...vastKeyView(), credit: Number.isFinite(credit) ? Math.round(credit * 100) / 100 : null, email: user?.email || '' })
+})
+gpuAdminRoutes.delete('/key', async (req, res) => {
+  await Settings.updateOne({ _id: 'global' }, { $set: { 'vast.keyEnc': '' } }, { upsert: true })
+  clearSettingsCache()
+  panelVastKey = ''
+  client = null
+  creditCache = { at: 0, value: null }
+  await audit(req, 'vast.key', 'global', { removed: true })
+  res.json(vastKeyView())
+})
+
 // Live refresh from Vast now (instead of waiting for the next tick).
 gpuAdminRoutes.post('/refresh', async (_req, res) => {
   touch()
@@ -3204,7 +3261,7 @@ gpuAdminRoutes.post('/rent', async (req, res) => {
 // "Add GPU": rent one more GPU now and raise the pool size to match. The cheapest offer inside the auto-rent rules;
 // if there is none, the best WearAct-capable GPU up to the fallback price cap (your GPU model first, then the fastest).
 gpuAdminRoutes.post('/add', async (req, res) => {
-  if (!vastConfigured()) throw httpError(400, 'Set VAST_API_KEY on the server first.')
+  if (!vastConfigured()) throw httpError(400, 'Add the Vast.ai API key in My account first.')
   if (!config.workerToken || config.workerToken.length < 24) throw httpError(400, 'Set WORKER_TOKEN (24+ random characters) on the server before renting a GPU.')
   const s = await getSettings({ fresh: true })
   if (s.gpu.power === 'off') throw httpError(409, 'Live try-on is switched off. Choose Auto or Always on first, then add GPUs.', 'GPU_OFF')

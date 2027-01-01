@@ -101,7 +101,7 @@ function PoolCard({ gpu, servers, canRent, renting }) {
             <button type="button" className="w-10 h-full flex items-center justify-center text-ink-muted hover:text-ink disabled:opacity-40" aria-label="Allow one GPU more" disabled={size >= 10 || setSize.isPending} onClick={() => setSize.mutate(size + 1)}><i className="fa-solid fa-plus text-[11px]" /></button>
           </div>
           <button type="button" className="btn-primary h-10 px-4" disabled={!canRent || off || busy || active >= 10}
-            title={!canRent ? "Set VAST_API_KEY and WORKER_TOKEN on the server first" : off ? "Choose Auto or Always on first" : active >= 10 ? "10 GPUs is the maximum" : ""}
+            title={!canRent ? "Add the Vast key in My account (and WORKER_TOKEN on the server) first" : off ? "Choose Auto or Always on first" : active >= 10 ? "10 GPUs is the maximum" : ""}
             onClick={() => add.mutate()}>
             <i className={`fa-solid ${busy ? "fa-circle-notch fa-spin" : "fa-plus"} text-[11px]`} /> {busy ? "Adding GPU…" : "Add GPU"}
           </button>
@@ -472,7 +472,7 @@ function OffersCard({ canRent, onRented }) {
                 key: "rent", label: "", className: "text-right",
                 render: (o) => (
                   <button type="button" className="btn-success" disabled={!canRent || !o.wearact}
-                    title={!o.wearact ? `Cannot run WearAct: ${o.wearactProblem}` : canRent ? "" : "Set VAST_API_KEY and WORKER_TOKEN first"}
+                    title={!o.wearact ? `Cannot run WearAct: ${o.wearactProblem}` : canRent ? "" : "Add the Vast key in My account (and WORKER_TOKEN on the server) first"}
                     onClick={() => { setRenting(o); setLabel(""); }}><i className="fa-solid fa-plus" /> Rent</button>
                 ),
               },
@@ -559,7 +559,7 @@ export default function Gpu() {
     <>
       {header}
       <div className="space-y-4 mb-6">
-        {!d.configured && <Notice tone="rose" icon="fa-solid fa-key">VAST_API_KEY is not set on the server. Add it to the server’s .env on the VPS, then run pm2 restart drape. Never paste it in the app or on GitHub.</Notice>}
+        {!d.configured && <Notice tone="rose" icon="fa-solid fa-key">No Vast.ai API key yet. Add it in My account (top-right menu → My account). Never paste it in the app or on GitHub.</Notice>}
         {!d.workerTokenSet && <Notice tone="amber" icon="fa-solid fa-shield-halved">WORKER_TOKEN is not set. Add a random 24+ character value on the server before renting a GPU. The server and the GPU worker use it to trust each other.</Notice>}
       </div>
       <div className="grid grid-cols-12 gap-6">
