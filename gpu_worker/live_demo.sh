@@ -69,7 +69,7 @@ export DRAPE_QUANT="${DRAPE_QUANT:-auto}"  # 8-bit DiT: fp8 on RTX 40xx/50xx (ab
 case "$DRAPE_QUANT" in none|"") ;; *) uv pip install -q -p "$PY" torchao || echo "torchao install failed: 8-bit runtime off" ;; esac
 "$PY" -c "import torch; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'gpu', torch.cuda.get_device_name(0))"
 
-say "Weights from the private VPS"
+say "Weights: finding the model source"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 # Keep this package separate from any older checkpoint already cached on the GPU.
 MODEL_ROOT="$ROOT/drape36"

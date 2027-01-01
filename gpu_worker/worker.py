@@ -290,7 +290,8 @@ def setup_info() -> dict:
     if stage.startswith("Weights"):
         gb = dir_gb(WEIGHTS_DIR)
         percent = 25 + int(min(1.0, gb / WEIGHTS_GB) * 62)
-        stage = f"Downloading the model: {gb:.1f} of {WEIGHTS_GB:.1f} GB"
+        src = "Cloudflare R2" if stage.startswith("Weights from R2") else "VPS" if stage.startswith("Weights from VPS") else ""
+        stage = f"Downloading from {src}: {gb:.1f} of {WEIGHTS_GB:.1f} GB" if src else f"Downloading the model: {gb:.1f} of {WEIGHTS_GB:.1f} GB"
     elif stage.startswith("Waiting") or stage.startswith("READY"):
         stage = "Loading the model on the GPU"
     elif stage.startswith("PyTorch"):
