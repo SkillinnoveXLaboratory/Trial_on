@@ -545,6 +545,11 @@ describe('GPU manager (Vast.ai)', () => {
   })
 })
 
+test('R2 signed links: SigV4 matches the AWS published example', () => {
+  const u = drape.presignV4({ host: 'examplebucket.s3.amazonaws.com', path: '/test.txt', region: 'us-east-1', keyId: 'AKIAIOSFODNN7EXAMPLE', secret: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', expires: 86400, now: new Date('2013-05-24T00:00:00Z') })
+  assert.equal(u.split('X-Amz-Signature=')[1], 'aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404')
+})
+
 describe('GPU startup diagnostics', () => {
   let fake
   let id

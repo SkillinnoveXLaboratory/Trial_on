@@ -102,33 +102,49 @@ for item in files:
         sys.exit("Error: invalid VPS model path")
     if not isinstance(size, int) or size < 1:
         sys.exit("Error: invalid model size")
-    print(name, size, path)
+    url = item.get("url") or "-"
+    if url != "-" and not re.fullmatch(r"https://[a-f0-9]{32}\.r2\.cloudflarestorage\.com/[A-Za-z0-9._~%/?&=-]+", url):
+        sys.exit("Error: invalid R2 link")
+    print(name, size, path, url)
 ')
+# R2 links (1-hour signed, private bucket) when the server has a Cloudflare R2 copy; the VPS stays the fallback.
+declare -A URL=()
+while read -r id bytes path url; do [ "$url" != "-" ] && URL[$id]="$url"; done <<< "$files"
+SOURCE=VPS; [ ${#URL[@]} -eq 11 ] && SOURCE=R2
+echo "Model source: $SOURCE"
 # Parallel download: every file at once, and the big files split into 256 MB byte ranges, about
 # DRAPE_DL_JOBS (default 8, leaving VPS bandwidth for live customers) connections together. One connection from a single VPS is usually far
 # below its real bandwidth. Each range resumes where it stopped; a finished file is never fetched again.
-DL_JOBS="${DRAPE_DL_JOBS:-8}"; [[ "$DL_JOBS" =~ ^[0-9]+$ ]] && [ "$DL_JOBS" -ge 1 ] && [ "$DL_JOBS" -le 64 ] || DL_JOBS=8
+DEF_JOBS=8; [ "$SOURCE" = R2 ] && DEF_JOBS=16  # R2 takes many connections; the VPS also carries live customers
+DL_JOBS="${DRAPE_DL_JOBS:-$DEF_JOBS}"; [[ "$DL_JOBS" =~ ^[0-9]+$ ]] && [ "$DL_JOBS" -ge 1 ] && [ "$DL_JOBS" -le 64 ] || DL_JOBS=$DEF_JOBS
 CHUNK=$((256 * 1024 * 1024))
 # fetch_range <id> <start> <end> <out>: appends the missing tail of one byte range, own retries (no duplicate bytes).
 fetch_range() {
   local id="$1" a="$2" b="$3" out="$4" want=$(( $3 - $2 + 1 )) have try
-  for try in 1 2 3 4 5 6; do
+  local r2="${URL[$id]:-}"
+  for try in 1 2 3 4 5 6 7 8; do
     have=$(stat -c %s "$out" 2>/dev/null || echo 0)
     [ "$have" -eq "$want" ] && return 0
     [ "$have" -gt "$want" ] && rm -f "$out" && have=0
-    printf 'header = "X-Vast-Id: %s"\nheader = "X-Worker-Token: %s"\n' "$VAST_ID" "$WORKER_TOKEN" |
-      curl -q --config - --fail --silent --show-error --proto '=https' --connect-timeout 20 \
-        --speed-limit 1024 --speed-time 120 --range "$((a + have))-$b" "$BASE/$id" >> "$out" || sleep $((try * 3))
+    if [ -n "$r2" ] && [ "$try" -le 4 ]; then  # R2 first; the signed link goes through stdin, not the command line
+      printf 'url = "%s"\n' "$r2" |
+        curl -q --config - --fail --silent --show-error --proto '=https' --connect-timeout 20 \
+          --speed-limit 1024 --speed-time 60 --range "$((a + have))-$b" >> "$out" || sleep $((try * 2))
+    else
+      printf 'header = "X-Vast-Id: %s"\nheader = "X-Worker-Token: %s"\n' "$VAST_ID" "$WORKER_TOKEN" |
+        curl -q --config - --fail --silent --show-error --proto '=https' --connect-timeout 20 \
+          --speed-limit 1024 --speed-time 120 --range "$((a + have))-$b" "$BASE/$id" >> "$out" || sleep $((try * 3))
+    fi
   done
   [ "$(stat -c %s "$out" 2>/dev/null || echo 0)" -eq "$want" ]
 }
 # If the VPS (or its proxy) ignores byte ranges, fall back to one whole-file connection per file.
 probe_id=$(printf '%s\n' "$files" | sort -k2 -n | head -1 | cut -d' ' -f1)
-probe=$(printf 'header = "X-Vast-Id: %s"\nheader = "X-Worker-Token: %s"\n' "$VAST_ID" "$WORKER_TOKEN" |
+[ "$SOURCE" = R2 ] && probe=1 || probe=$(printf 'header = "X-Vast-Id: %s"\nheader = "X-Worker-Token: %s"\n' "$VAST_ID" "$WORKER_TOKEN" |
   curl -q --config - --fail --silent --proto '=https' --connect-timeout 20 --range 0-0 "$BASE/$probe_id" | wc -c) || probe=0
 if [ "$probe" != 1 ]; then echo "VPS does not serve byte ranges: one connection per file"; CHUNK=$((1 << 40)); fi
 declare -a TASKS=() BIG=()
-while read -r id bytes path; do
+while read -r id bytes path _url; do
   dest="$MODEL_ROOT/$path"
   mkdir -p "$(dirname "$dest")"
   if [ -f "$dest" ] && [ "$(stat -c %s "$dest")" = "$bytes" ]; then
@@ -142,7 +158,7 @@ while read -r id bytes path; do
   BIG+=("$id $bytes $n $dest")
 done <<< "$files"
 if [ ${#TASKS[@]} -gt 0 ]; then
-  say "Weights from VPS: ${#BIG[@]} files, ${#TASKS[@]} parts, $DL_JOBS at a time"
+  say "Weights from $SOURCE: ${#BIG[@]} files, ${#TASKS[@]} parts, $DL_JOBS at a time"
   t0=$(date +%s)
   running=0; failed=0
   for t in "${TASKS[@]}"; do

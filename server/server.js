@@ -3,6 +3,7 @@
 //   Start:        npm start                  (node server.js)
 //   First admin:  npm run create-admin -- --email you@company.com --name "Your Name"
 //   Model access: node server.js check-model
+//   Model on Cloudflare R2: node server.js upload-model-r2   then   node server.js check-r2
 //   Tests:        npm test                   (tests/server.test.js in the repo root)
 //
 // The tests import this file with DRAPE_NO_START=1 so it does not start.
@@ -29,6 +30,11 @@
  * # HTTPS API origin for rented GPUs and the private model directory on the VPS
  * PUBLIC_URL=https://drape.skillinnovex.in
  * MODEL_DIR=/home/drape.skillinnovex.in/Model
+ * # Optional Cloudflare R2 copy of the model (private bucket, much faster GPU setup)
+ * R2_ACCOUNT_ID=
+ * R2_ACCESS_KEY_ID=
+ * R2_SECRET_ACCESS_KEY=
+ * R2_BUCKET=
  * # GPU manager check interval in ms (default 15000)
  * GPU_TICK_MS=15000
  * # WebRTC live video through the TURN relay on the VPS (vps/setup_turn.sh). Leave empty to keep it off.
@@ -89,6 +95,14 @@ const config = {
   vastBase: (env.VAST_BASE_URL || 'https://console.vast.ai').replace(/\/+$/, ''),
   workerToken: env.WORKER_TOKEN || '',
   modelDir: resolve(env.MODEL_DIR || '/home/drape.skillinnovex.in/Model'),
+  // Cloudflare R2 copy of the model (private bucket; GPUs get 1-hour signed links). All four set = on.
+  r2: {
+    account: (env.R2_ACCOUNT_ID || '').trim(),
+    keyId: (env.R2_ACCESS_KEY_ID || '').trim(),
+    secret: (env.R2_SECRET_ACCESS_KEY || '').trim(),
+    bucket: (env.R2_BUCKET || '').trim(),
+    prefix: (env.R2_PREFIX ?? 'drape36/').trim(),
+  },
   gpuTickMs: num(env.GPU_TICK_MS, 15000),
 
   // WebRTC live video through our TURN relay (coturn on the VPS, `use-auth-secret`). Both unset: WebRTC off.
@@ -2268,6 +2282,107 @@ async function checkModelAccess() {
   return failures.length === 0
 }
 
+/* ---------- Cloudflare R2 copy of the model ----------
+ * Downloads from R2 are free and far faster than one VPS. The bucket stays private: each GPU gets
+ * AWS SigV4 presigned GET links that expire after an hour. Upload once on the VPS with
+ *   node server.js upload-model-r2        (skips files already there with the right size)
+ *   node server.js check-r2               (HEAD every file through a signed link)
+ */
+const r2Ready = () => { const r = config.r2; return !!(r.account && r.keyId && r.secret && r.bucket && /^[a-f0-9]{32}$/.test(r.account)) }
+const rfc3986 = v => encodeURIComponent(v).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())
+// Generic SigV4 query signing (also checked in the tests against AWS's published example).
+function presignV4({ method = 'GET', host, path, region, service = 's3', keyId, secret, expires = 3600, query = {}, now = new Date() }) {
+  const amzDate = now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')
+  const date = amzDate.slice(0, 8)
+  const scope = `${date}/${region}/${service}/aws4_request`
+  const params = {
+    ...query,
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': `${keyId}/${scope}`,
+    'X-Amz-Date': amzDate,
+    'X-Amz-Expires': String(expires),
+    'X-Amz-SignedHeaders': 'host',
+  }
+  const qs = Object.keys(params).sort().map(k => `${rfc3986(k)}=${rfc3986(params[k])}`).join('&')
+  const canonical = [method, path, qs, `host:${host}`, '', 'host', 'UNSIGNED-PAYLOAD'].join('\n')
+  const toSign = ['AWS4-HMAC-SHA256', amzDate, scope, crypto.createHash('sha256').update(canonical).digest('hex')].join('\n')
+  const h = (k, v) => crypto.createHmac('sha256', k).update(v).digest()
+  const kSign = h(h(h(h(`AWS4${secret}`, date), region), service), 'aws4_request')
+  return `https://${host}${path}?${qs}&X-Amz-Signature=${crypto.createHmac('sha256', kSign).update(toSign).digest('hex')}`
+}
+function r2Url(key, { method = 'GET', query = {}, expires = 3600 } = {}) {
+  const r = config.r2
+  const path = '/' + [r.bucket, ...`${r.prefix}${key}`.split('/')].map(rfc3986).join('/')
+  return presignV4({ method, host: `${r.account}.r2.cloudflarestorage.com`, path, region: 'auto', keyId: r.keyId, secret: r.secret, expires, query })
+}
+async function r2Size(key) {
+  const r = await fetch(r2Url(key, { method: 'HEAD', expires: 300 }), { method: 'HEAD' })
+  if (r.status === 404) return -1
+  if (!r.ok) throw new Error(`R2 HEAD ${key}: HTTP ${r.status}`)
+  return Number(r.headers.get('content-length'))
+}
+async function checkR2() {
+  if (!r2Ready()) { console.error('[r2] Not configured: set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET'); return false }
+  let ok = true
+  for (const file of modelFiles) {
+    const size = await r2Size(file.path).catch(e => { console.error(`[r2] ${e.message}`); return -2 })
+    if (size !== file.bytes) { ok = false; console.error(`[r2] ${file.path}: ${size === -1 ? 'missing' : size === -2 ? 'error' : `${size} bytes, expected ${file.bytes}`}`) }
+  }
+  console.log(ok ? `[r2] All ${modelFiles.length} model files in R2 bucket ${config.r2.bucket}` : '[r2] R2 copy incomplete: GPUs download from the VPS')
+  return ok
+}
+// Multipart upload (parts of 32 MB, 4 at a time); files already in R2 with the right size are skipped.
+async function uploadModelR2() {
+  if (!r2Ready()) { console.error('[r2] Not configured: set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET in .env'); return false }
+  const PART = 32 * 1024 * 1024
+  for (const file of modelFiles) {
+    const local = await checkModelFile(file)
+    if (await r2Size(file.path) === file.bytes) { console.log(`[r2] ${file.path}: already uploaded`); continue }
+    const t0 = Date.now()
+    const handle = await open(local, 'r')
+    try {
+      const init = await fetch(r2Url(file.path, { method: 'POST', query: { uploads: '' } }), { method: 'POST' })
+      const initXml = await init.text()
+      const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(initXml)?.[1]
+      if (!init.ok || !uploadId) throw new Error(`R2 could not start the upload of ${file.path}: HTTP ${init.status}`)
+      const parts = Math.ceil(file.bytes / PART)
+      const etags = new Array(parts)
+      let next = 0
+      const worker = async () => {
+        for (let i = next++; i < parts; i = next++) {
+          const len = Math.min(PART, file.bytes - i * PART)
+          const buf = Buffer.alloc(len)
+          await handle.read(buf, 0, len, i * PART)
+          for (let attempt = 1; ; attempt++) {
+            const r = await fetch(r2Url(file.path, { method: 'PUT', query: { partNumber: String(i + 1), uploadId } }), { method: 'PUT', body: buf }).catch(e => ({ ok: false, status: e.message }))
+            if (r.ok) { etags[i] = r.headers.get('etag'); break }
+            if (attempt >= 5) throw new Error(`R2 part ${i + 1} of ${file.path} failed: ${r.status}`)
+            await sleep(attempt * 2000)
+          }
+          process.stdout.write(`\r[r2] ${file.path}: ${etags.filter(Boolean).length}/${parts} parts`)
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      const body = `<CompleteMultipartUpload>${etags.map((e, i) => `<Part><PartNumber>${i + 1}</PartNumber><ETag>${e}</ETag></Part>`).join('')}</CompleteMultipartUpload>`
+      const done = await fetch(r2Url(file.path, { method: 'POST', query: { uploadId } }), { method: 'POST', body, headers: { 'Content-Type': 'application/xml' } })
+      if (!done.ok) throw new Error(`R2 could not finish ${file.path}: HTTP ${done.status} ${(await done.text()).slice(0, 200)}`)
+    } finally {
+      await handle.close()
+    }
+    const secs = Math.max(1, Math.round((Date.now() - t0) / 1000))
+    console.log(`\n[r2] ${file.path}: uploaded in ${secs}s (${Math.round(file.bytes / secs / 1048576)} MB/s)`)
+  }
+  return checkR2()
+}
+// Whether the R2 copy is complete: checked at start and then at most every 10 minutes.
+let r2State = { at: 0, ok: false }
+async function r2Usable() {
+  if (!r2Ready()) return false
+  if (Date.now() - r2State.at < 10 * 60_000) return r2State.ok
+  r2State = { at: Date.now(), ok: await checkR2().catch(() => false) }
+  return r2State.ok
+}
+
 liveRoutes.use('/gpu/model-files', async (req, res, next) => {
   const vastId = Number(req.get('x-vast-id'))
   const srv = Number.isSafeInteger(vastId) && vastId > 0 ? await workerByKey(vastId, req.get('x-worker-token')) : null
@@ -2277,8 +2392,11 @@ liveRoutes.use('/gpu/model-files', async (req, res, next) => {
 })
 
 liveRoutes.get('/gpu/model-files', async (_req, res) => {
-  if (!await checkModelAccess()) throw httpError(503, 'VPS model files unavailable. Check the server log.')
-  res.json({ files: modelFiles })
+  // R2 first (url: 1-hour signed link per file); the VPS files stay the fallback for every part.
+  const r2 = await r2Usable()
+  const vps = await checkModelAccess()
+  if (!r2 && !vps) throw httpError(503, 'Model files unavailable (no R2 copy and the VPS files are missing). Check the server log.')
+  res.json({ source: r2 ? 'r2' : 'vps', files: modelFiles.map(f => (r2 ? { ...f, url: r2Url(f.path) } : f)) })
 })
 
 liveRoutes.get('/gpu/model-files/:id', async (req, res, next) => {
@@ -4595,10 +4713,13 @@ const isMain = process.env.DRAPE_NO_START !== '1'
 if (isMain) {
   if (process.argv[2] === 'create-admin') await createAdmin()
   else if (process.argv[2] === 'check-model') process.exitCode = await checkModelAccess() ? 0 : 1
+  else if (process.argv[2] === 'upload-model-r2') process.exitCode = await uploadModelR2() ? 0 : 1
+  else if (process.argv[2] === 'check-r2') process.exitCode = await checkR2() ? 0 : 1
   else await start()
 }
 
 export {
+  presignV4,
   config,
   assertConfig,
   HttpError,
