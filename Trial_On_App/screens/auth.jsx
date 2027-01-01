@@ -19,7 +19,7 @@ export function Splash() {
         <Shirt size={34} color={colors.ink} />
         <View style={st.logoDot} />
       </Animated.View>
-      <T w={800} size={34} color="#fff" style={{ letterSpacing: -1 }}>Drape</T>
+      <T w={800} size={34} color="#fff" style={{ letterSpacing: -1 }}>TryonInteraktv</T>
       <T size={14} color="rgba(255,255,255,0.6)">AI Virtual Try-On</T>
       <View style={st.bar}>
         <Animated.View style={[st.barFill, { transform: [{ translateX: bar.interpolate({ inputRange: [0, 1], outputRange: [-60, 150] }) }] }]} />
@@ -82,7 +82,7 @@ export function Login({ onBack, onSuccess, onSignup, notify }) {
         <T size={13} color={colors.muted} style={st.sub}>Sign in with your organisation account to try on your own garments.</T>
         <Field label="Email Address" icon={Mail} value={email} onChangeText={setEmail} keyboardType="email-address" autoCapitalize="none" autoComplete="email" textContentType="emailAddress" returnKeyType="next" />
         <Field label="Password" icon={Lock} value={password} onChangeText={setPassword} secure autoComplete="current-password" textContentType="password" returnKeyType="go" onSubmitEditing={submit} error={error} />
-        <Pressable onPress={() => notify('Ask your Drape admin to reset your password.')} style={{ alignSelf: 'flex-end', marginTop: 14, marginBottom: 22 }}>
+        <Pressable onPress={() => notify('Ask your TryonInteraktv admin to reset your password.')} style={{ alignSelf: 'flex-end', marginTop: 14, marginBottom: 22 }}>
           <T w={600} size={13}>Forgot Password?</T>
         </Pressable>
         <Btn title="Sign In" onPress={submit} busy={busy} disabled={!ok} />

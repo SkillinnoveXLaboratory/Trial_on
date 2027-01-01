@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Drape Try-On",
+    "name": "TryonInteraktv",
     "slug": "drape-trial-on",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -30,7 +30,7 @@
       [
         "expo-camera",
         {
-          "cameraPermission": "Drape uses the camera to record a short clip so you can see outfits on you.",
+          "cameraPermission": "TryonInteraktv uses the camera to record a short clip so you can see outfits on you.",
           "microphonePermission": false,
           "recordAudioAndroid": false
         }
@@ -38,15 +38,15 @@
       [
         "expo-image-picker",
         {
-          "photosPermission": "Drape needs your photos to pick a picture of a garment.",
-          "cameraPermission": "Drape uses the camera to take a photo of a garment."
+          "photosPermission": "TryonInteraktv needs your photos to pick a picture of a garment.",
+          "cameraPermission": "TryonInteraktv uses the camera to take a photo of a garment."
         }
       ],
       [
         "expo-media-library",
         {
-          "photosPermission": "Drape saves your try-on looks to your gallery.",
-          "savePhotosPermission": "Drape saves your try-on looks to your gallery.",
+          "photosPermission": "TryonInteraktv saves your try-on looks to your gallery.",
+          "savePhotosPermission": "TryonInteraktv saves your try-on looks to your gallery.",
           "granularPermissions": ["photo", "video"]
         }
       ],

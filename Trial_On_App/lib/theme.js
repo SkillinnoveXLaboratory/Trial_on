@@ -20,12 +20,13 @@ export const colors = {
   white: '#ffffff',
 }
 
+// Lato comes in 400, 700 and 900: medium weights use Regular, semibold uses Bold, extra bold uses Black.
 export const font = {
-  400: 'PlusJakartaSans_400Regular',
-  500: 'PlusJakartaSans_500Medium',
-  600: 'PlusJakartaSans_600SemiBold',
-  700: 'PlusJakartaSans_700Bold',
-  800: 'PlusJakartaSans_800ExtraBold',
+  400: 'Lato_400Regular',
+  500: 'Lato_400Regular',
+  600: 'Lato_700Bold',
+  700: 'Lato_700Bold',
+  800: 'Lato_900Black',
 }
 
 export const radius = { pill: 999, card: 20, big: 24 }

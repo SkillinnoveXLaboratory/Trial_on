@@ -8,7 +8,7 @@ import { initials } from "../lib/format";
 // A crumb with a link (e.g. back to Users from a user) shows as a small back link above the title.
 export function PageHeader({ title, heading, subtitle, crumbs = [], actions }) {
   useEffect(() => {
-    document.title = `${title} · Drape Admin`;
+    document.title = `${title} · TryonInteraktv Admin`;
   }, [title]);
   const back = [...crumbs].reverse().find((c) => c.to && c.to !== "/");
   return (

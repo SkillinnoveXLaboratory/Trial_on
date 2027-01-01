@@ -14,7 +14,7 @@ export default function Login() {
   const [show, setShow] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => { document.title = "Sign in · Drape Admin"; }, []);
+  useEffect(() => { document.title = "Sign in · TryonInteraktv Admin"; }, []);
 
   const submit = async (e) => {
     e.preventDefault();
@@ -34,7 +34,7 @@ export default function Login() {
       <div className="hidden lg:flex w-[46%] flex-col justify-between p-10">
         <div className="flex items-center gap-2.5">
           <div className="w-8 h-8 rounded-lg bg-ink text-white flex items-center justify-center"><i className="fa-solid fa-shirt text-[12px]" /></div>
-          <span className="text-[17px] font-semibold text-ink tracking-[-0.01em]">Drape</span>
+          <span className="text-[17px] font-semibold text-ink tracking-[-0.01em]">TryonInteraktv</span>
         </div>
         <div>
           <h1 className="text-[40px] leading-[1.1] font-semibold text-ink tracking-[-0.03em]">AI virtual try-on,<br />run from one place.</h1>
@@ -56,7 +56,7 @@ export default function Login() {
         <form onSubmit={submit} className="w-full max-w-[360px]">
           <div className="lg:hidden flex items-center gap-2.5 mb-8">
             <div className="w-8 h-8 rounded-lg bg-ink text-white flex items-center justify-center"><i className="fa-solid fa-shirt text-[12px]" /></div>
-            <span className="text-[17px] font-semibold text-ink">Drape Admin</span>
+            <span className="text-[17px] font-semibold text-ink">TryonInteraktv Admin</span>
           </div>
           <h2 className="text-[26px] font-semibold text-ink tracking-[-0.02em]">Welcome back</h2>
           <p className="text-[13px] text-ink-muted mt-1 mb-7">Sign in with your admin account.</p>

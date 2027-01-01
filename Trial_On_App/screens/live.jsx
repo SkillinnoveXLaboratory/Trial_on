@@ -8,7 +8,7 @@ import * as Haptics from 'expo-haptics'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { Camera, Check, CircleAlert, Download, Server, Share2, Shirt, Sparkles, Video, X } from 'lucide-react-native'
 import { absUrl, garmentThumb, request } from '../lib/api'
-import { downloadToCache, saveToGallery, shareFile } from '../lib/media'
+import { downloadToCache, saveDataUrl, saveToGallery, shareFile } from '../lib/media'
 import { duration } from '../lib/format'
 import { colors } from '../lib/theme'
 import { Btn, Header, IconBtn, T } from '../components/ui'
@@ -67,6 +67,11 @@ export function LiveCamera({ garment, token, isOrg, unlimited, back, notify, onE
     else if (m.type === 'guest') notify(`${Math.max(0, m.limit - m.used)} of ${m.limit} free try-ons left today`)
     else if (m.type === 'started') Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {})
     else if (m.type === 'error' && m.code) onError?.({ code: m.code, message: m.message })
+    else if (m.type === 'snapshot' && typeof m.data === 'string' && m.data.startsWith('data:image/jpeg;base64,')) {
+      saveDataUrl(m.data)
+        .then(() => { Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {}); notify('Photo saved to your gallery') })
+        .catch(e => notify(e.message || 'Could not save the photo'))
+    }
   }, [back, onBalance, notify, onError])
 
   if (!perm) return <View style={st.black} />

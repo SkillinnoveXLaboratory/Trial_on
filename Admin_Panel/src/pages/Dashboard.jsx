@@ -186,7 +186,7 @@ export default function Dashboard() {
           <span className="text-[12px] text-ink-muted">{d.users.newThisMonth} new organisation{d.users.newThisMonth === 1 ? "" : "s"} this month</span>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-          <Shortcut title="Organisations" text="Shops using Drape: credits, status and their try-ons." count={`${num(d.users.orgsActive)} active`} icon="fa-regular fa-building" to="/users?role=org" />
+          <Shortcut title="Organisations" text="Shops using TryonInteraktv: credits, status and their try-ons." count={`${num(d.users.orgsActive)} active`} icon="fa-regular fa-building" to="/users?role=org" />
           <Shortcut title="Credit requests" text="Top-ups shops asked for. Approve after payment." count={`${num(d.pendingRequests)} waiting`} icon="fa-regular fa-envelope" to="/credit-requests" action="Review" />
           <Shortcut title="Garment catalogue" text="Garments customers can try on live." count={`${num(d.products)} items`} icon="fa-solid fa-shirt" to="/products" />
           <Shortcut title="GPU servers" text="Add GPUs to serve more customers at the same time." count={`${num(servers.length)} GPU${servers.length === 1 ? "" : "s"}`} icon="fa-solid fa-microchip" to="/gpu" />

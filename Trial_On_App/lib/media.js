@@ -26,5 +26,17 @@ export async function saveToGallery(localUri) {
 
 export async function shareFile(localUri, mimeType) {
   if (!(await Sharing.isAvailableAsync())) throw new Error('Sharing is not available on this device.')
-  await Sharing.shareAsync(localUri, { mimeType, dialogTitle: 'Share my Drape look' })
+  await Sharing.shareAsync(localUri, { mimeType, dialogTitle: 'Share my TryonInteraktv look' })
+}
+
+// Save a JPEG data URL (a photo of the live try-on) to the gallery.
+export async function saveDataUrl(dataUrl) {
+  const b64 = String(dataUrl).split(',')[1] || ''
+  const bin = globalThis.atob(b64)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+  const file = new File(Paths.cache, `drape-look-${Date.now()}.jpg`)
+  file.create()
+  file.write(bytes)
+  await saveToGallery(file.uri)
 }

@@ -91,7 +91,7 @@ function Sidebar({ collapsed, onToggle, todo }) {
         <div className="flex items-center gap-2">
           <Link to="/" className={`flex-1 min-w-0 flex items-center gap-2.5 h-11 px-2 rounded-xl bg-white border border-line shadow-card hover:border-line-strong ${collapsed ? "justify-center px-0" : ""}`}>
             <div className="w-7 h-7 rounded-lg bg-ink flex items-center justify-center text-white flex-shrink-0"><i className="fa-solid fa-shirt text-[11px]" /></div>
-            <span className="sidebar-text text-[15px] font-semibold text-ink tracking-[-0.01em] truncate">Drape</span>
+            <span className="sidebar-text text-[15px] font-semibold text-ink tracking-[-0.01em] truncate">TryonInteraktv</span>
             <span className="sidebar-text ml-auto text-[10px] text-ink-faint pr-1 flex flex-col leading-[6px]"><i className="fa-solid fa-chevron-up" /><i className="fa-solid fa-chevron-down" /></span>
           </Link>
         </div>

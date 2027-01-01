@@ -1,4 +1,4 @@
-// Thin fetch wrapper for the Drape API. The admin token lives in localStorage (30-day JWT, revocable on the server).
+// Thin fetch wrapper for the TryonInteraktv API. The admin token lives in localStorage (30-day JWT, revocable on the server).
 const TOKEN_KEY = "drape-admin-token";
 export const API_ORIGIN = (import.meta.env.VITE_API_ORIGIN || "").replace(/\/+$/, "");
 

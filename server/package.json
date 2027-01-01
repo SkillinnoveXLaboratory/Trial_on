@@ -26,5 +26,5 @@
   "devDependencies": {
     "mongodb-memory-server": "^10.4.3"
   },
-  "description": "Drape AI Virtual Try-On API: organisations, credits, admin, Vast.ai GPU manager"
+  "description": "TryonInteraktv AI Virtual Try-On API: organisations, credits, admin, Vast.ai GPU manager"
 }

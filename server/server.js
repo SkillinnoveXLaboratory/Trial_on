@@ -1,4 +1,4 @@
-// Drape – AI Virtual Try-On API (organisations, credits, admin, Vast.ai GPU manager, live video try-on)
+// TryonInteraktv – AI Virtual Try-On API (organisations, credits, admin, Vast.ai GPU manager, live video try-on)
 // The whole server is this one file.
 //   Start:        npm start                  (node server.js)
 //   First admin:  npm run create-admin -- --email you@company.com --name "Your Name"
@@ -1032,7 +1032,7 @@ async function driveAccessToken() {
  * ==================================================================================================== */
 
 /**
- * Starts the Drape setup on a GPU that was rented in the Vast.ai console (its own on-start script is not ours).
+ * Starts the TryonInteraktv setup on a GPU that was rented in the Vast.ai console (its own on-start script is not ours).
  * The server adds its own SSH key to the instance through the Vast API, connects over SSH and runs the
  * one-line setup command in the background. No one has to paste anything. The command carries only that
  * GPU's own key (workerKey), never WORKER_TOKEN.
@@ -2471,7 +2471,7 @@ paymentRoutes.use(requireOrg)
 
 paymentRoutes.post('/orders', rateLimit({ windowMs: 60_000, max: 6, key: req => `pay:${req.user._id}`, message: 'Please wait a moment before trying again.' }), async (req, res) => {
   const s = await getSettings({ fresh: true })
-  if (!paymentsReady(s)) throw httpError(503, 'Online payment is not available yet. Ask the Drape admin to add credits.', 'PAYMENTS_OFF')
+  if (!paymentsReady(s)) throw httpError(503, 'Online payment is not available yet. Ask the TryonInteraktv admin to add credits.', 'PAYMENTS_OFF')
   const amount = Number(req.body?.amount)
   if (!(s.payments.packs || []).includes(amount)) throw httpError(400, 'Choose one of the credit packs')
   let phone = String(req.body?.phone ?? req.user.phone ?? '').replace(/[\s-]/g, '').replace(/^(\+91|91(?=\d{10}$)|0(?=\d{10}$))/, '')
@@ -2487,9 +2487,9 @@ paymentRoutes.post('/orders', rateLimit({ windowMs: 60_000, max: 6, key: req => 
       order_id: pay.orderId,
       order_amount: amount,
       order_currency: 'INR',
-      customer_details: { customer_id: `org_${req.user._id}`, customer_phone: phone, customer_email: req.user.email, customer_name: (req.user.orgName || req.user.name || 'Drape shop').slice(0, 60) },
+      customer_details: { customer_id: `org_${req.user._id}`, customer_phone: phone, customer_email: req.user.email, customer_name: (req.user.orgName || req.user.name || 'TryonInteraktv shop').slice(0, 60) },
       order_meta: { return_url: `${base}/pay/done?order_id={order_id}`, ...(base.startsWith('https://') ? { notify_url: `${base}/api/payments/cashfree/webhook` } : {}) },
-      order_note: `${amount} Drape credits`,
+      order_note: `${amount} TryonInteraktv credits`,
     })
   } catch (e) {
     await Payment.updateOne({ _id: pay._id }, { status: 'failed', error: e.message.slice(0, 300) })
@@ -2517,8 +2517,8 @@ paymentRoutes.get('/', async (req, res) => {
 
 const PAY_PAGE = `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Drape · Buy credits</title>
-<style>body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f5f5f6;color:#0a0a0a;display:flex;min-height:100vh;align-items:center;justify-content:center}
+<title>TryonInteraktv · Buy credits</title><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lato:wght@400;700;900&display=swap">
+<style>body{margin:0;font-family:Lato,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f5f5f6;color:#0a0a0a;display:flex;min-height:100vh;align-items:center;justify-content:center}
 .c{background:#fff;border-radius:20px;padding:28px 24px;max-width:340px;text-align:center;box-shadow:0 1px 3px rgba(0,0,0,.06)}
 .s{width:28px;height:28px;border:3px solid #e4e4e7;border-top-color:#0a0a0a;border-radius:50%;margin:0 auto 16px;animation:r 1s linear infinite}@keyframes r{to{transform:rotate(360deg)}}
 p{color:#71717a;font-size:14px;line-height:1.5}</style>
@@ -2527,7 +2527,7 @@ p{color:#71717a;font-size:14px;line-height:1.5}</style>
 <script>
 const h = new URLSearchParams(location.hash.slice(1)); const sid = h.get('s')
 const say = (t, m) => { document.getElementById('sp').style.display = 'none'; document.getElementById('t').textContent = t; document.getElementById('m').textContent = m }
-if (!sid) say('Payment link is incomplete', 'Start the payment again from the Drape app.')
+if (!sid) say('Payment link is incomplete', 'Start the payment again from the TryonInteraktv app.')
 else if (!window.Cashfree) say('Could not load Cashfree', 'Check your internet connection and try again.')
 else Cashfree({ mode: '__MODE__' }).checkout({ paymentSessionId: sid, redirectTarget: '_self' }).then(r => { if (r && r.error) say('Payment did not open', r.error.message || 'Please try again from the app.') })
 </script></body></html>`
@@ -2535,15 +2535,15 @@ else Cashfree({ mode: '__MODE__' }).checkout({ paymentSessionId: sid, redirectTa
 function payDonePage(state, pay) {
   const esc = t => String(t).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch])
   const [title, text] = state === 'paid'
-    ? ['Payment successful', `${pay.credits} credits were added to your shop. Go back to the Drape app.`]
+    ? ['Payment successful', `${pay.credits} credits were added to your shop. Go back to the TryonInteraktv app.`]
     : state === 'created'
       ? ['Payment not finished', 'If money was taken, the credits are added within a few minutes. Otherwise try again from the app.']
-      : ['Payment failed', 'No credits were added. Please try again from the Drape app.']
-  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Drape · ${esc(title)}</title>
-<style>body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f5f5f6;color:#0a0a0a;display:flex;min-height:100vh;align-items:center;justify-content:center}
+      : ['Payment failed', 'No credits were added. Please try again from the TryonInteraktv app.']
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TryonInteraktv · ${esc(title)}</title><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lato:wght@400;700;900&display=swap">
+<style>body{margin:0;font-family:Lato,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f5f5f6;color:#0a0a0a;display:flex;min-height:100vh;align-items:center;justify-content:center}
 .c{background:#fff;border-radius:20px;padding:28px 24px;max-width:340px;text-align:center}p{color:#71717a;font-size:14px;line-height:1.5}
 a{display:inline-block;margin-top:10px;background:#0a0a0a;color:#fff;text-decoration:none;padding:12px 22px;border-radius:12px;font-weight:600}</style></head>
-<body><div class="c"><h2>${state === 'paid' ? '✓ ' : ''}${esc(title)}</h2><p>${esc(text)}</p><a href="drape://credits">Back to Drape</a></div></body></html>`
+<body><div class="c"><h2>${state === 'paid' ? '✓ ' : ''}${esc(title)}</h2><p>${esc(text)}</p><a href="drape://credits">Back to TryonInteraktv</a></div></body></html>`
 }
 
 /* ====================================================================================================
@@ -3514,17 +3514,17 @@ function createApp() {
 // Demo catalogue for guest mode (same garments as the prototype). Only inserted when empty.
 const U = id => `https://images.unsplash.com/photo-${id}?auto=format&fit=crop&w=600&h=750&q=80`
 const DEMO = [
-  ['Chambray Dot Shirt', 'Drape Basics', 'Shirts', 'shirt', 1499, '#5b6f8c', 'New', '1596755094514-f87e34085b2c'],
-  ['Classic White Oxford', 'Drape Formal', 'Shirts', 'shirt', 1799, '#f4f4f2', '', '1598033129183-c4f50c736f10'],
+  ['Chambray Dot Shirt', 'TryonInteraktv Basics', 'Shirts', 'shirt', 1499, '#5b6f8c', 'New', '1596755094514-f87e34085b2c'],
+  ['Classic White Oxford', 'TryonInteraktv Formal', 'Shirts', 'shirt', 1799, '#f4f4f2', '', '1598033129183-c4f50c736f10'],
   ['Mustard Check Flannel', 'Northwood', 'Shirts', 'shirt', 1699, '#b8902f', 'Trending', '1607345366928-199ea26cfe3e'],
   ['Noir Graphic Tee', 'Street Lab', 'Tees', 't-shirt', 799, '#111111', '', '1583743814966-8936f5b7be1a'],
   ['Sand Print Tee', 'Street Lab', 'Tees', 't-shirt', 899, '#d9d0c1', '', '1576566588028-4147f3842f27'],
-  ['Crest Black Tee', 'Drape Basics', 'Tees', 't-shirt', 749, '#1b1b1b', '', '1618354691373-d851c5c3a990'],
-  ['Cloud Sweatshirt', 'Drape Basics', 'Outerwear', 'sweatshirt', 1299, '#f7f7f7', '', '1620799140408-edc6dcb6d633'],
+  ['Crest Black Tee', 'TryonInteraktv Basics', 'Tees', 't-shirt', 749, '#1b1b1b', '', '1618354691373-d851c5c3a990'],
+  ['Cloud Sweatshirt', 'TryonInteraktv Basics', 'Outerwear', 'sweatshirt', 1299, '#f7f7f7', '', '1620799140408-edc6dcb6d633'],
   ['Heather Grey Hoodie', 'Northwood', 'Outerwear', 'hoodie', 1999, '#9ca3af', '', '1556821840-3a63f95609a7'],
   ['Rust Bomber Jacket', 'Northwood', 'Outerwear', 'bomber jacket', 2999, '#b8643f', 'Bestseller', '1591047139829-d91aecb6caea'],
   ['Biker Leather Jacket', 'Moto Co.', 'Outerwear', 'leather jacket', 5499, '#0f0f0f', '', '1551028719-00167b16eac5'],
-  ['Windowpane Suit Blazer', 'Drape Formal', 'Formal', 'suit blazer with waistcoat, shirt and tie', 6999, '#3d5a8a', '', '1594938298603-c8148c4dae35'],
+  ['Windowpane Suit Blazer', 'TryonInteraktv Formal', 'Formal', 'suit blazer with waistcoat, shirt and tie', 6999, '#3d5a8a', '', '1594938298603-c8148c4dae35'],
   ['Scarlet Evening Gown', 'Maison Rouge', 'Women', 'full-length evening dress', 4499, '#c21d2b', '', '1595777457583-95e059d581b8', true],
   ['Crochet Fringe Poncho', 'Maison Rouge', 'Women', 'crochet poncho top', 1599, '#efe6cf', '', '1434389677669-e08b4cac3105'],
 ]
@@ -3546,11 +3546,12 @@ const LIVE_PAGE = `<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <meta name="robots" content="noindex">
-<title>Drape · Live try-on</title>
+<title>TryonInteraktv · Live try-on</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lato:wght@400;700;900&display=swap">
 <style>
   :root { --ink: #0b0b0f; --lime: #c8f169; --red: #e5484d; --glass: rgba(20, 20, 24, .55); --line: rgba(255, 255, 255, .12); }
   * { box-sizing: border-box; margin: 0; }
-  html, body { height: 100%; background: #000; color: #fff; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; -webkit-user-select: none; user-select: none; }
+  html, body { height: 100%; background: #000; color: #fff; font: 14px/1.4 Lato, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; -webkit-user-select: none; user-select: none; }
   #out, #outv, #outfx, #cam { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
   #out, #outv, #outfx { z-index: 1; opacity: 0; transition: opacity .4s; }
   #out.on, #outv.on, #outfx.on { opacity: 1; }
@@ -3558,14 +3559,38 @@ const LIVE_PAGE = `<!DOCTYPE html>
   #cam { z-index: 0; }
   .mirror { transform: scaleX(-1); }
   #pip { position: fixed; right: 14px; bottom: calc(150px + env(safe-area-inset-bottom)); width: 92px; height: 160px; object-fit: cover; border-radius: 14px; border: 1px solid var(--line); z-index: 3; display: none; background: #111; }
-  .top { position: fixed; left: 14px; right: 14px; top: calc(12px + env(safe-area-inset-top)); display: flex; gap: 8px; align-items: center; justify-content: space-between; z-index: 5; }
-  .btn { width: 42px; height: 42px; border-radius: 21px; background: var(--glass); border: 1px solid var(--line); color: #fff; display: grid; place-items: center; font-size: 18px; cursor: pointer; }
-  .chip { display: flex; align-items: center; gap: 8px; height: 42px; padding: 0 14px 0 5px; border-radius: 99px; background: var(--glass); border: 1px solid var(--line); max-width: 60vw; }
-  .chip img { width: 32px; height: 32px; border-radius: 16px; object-fit: cover; background: #222; }
-  .chip span { font-weight: 700; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .badge { position: fixed; left: 14px; top: calc(64px + env(safe-area-inset-top)); z-index: 5; display: none; gap: 6px; align-items: center; padding: 6px 10px; border-radius: 99px; background: var(--ink); color: var(--lime); font-weight: 700; font-size: 11px; }
-  .badge i { width: 7px; height: 7px; border-radius: 4px; background: var(--red); animation: blink 1.2s infinite; }
+  /* top left: garment card */
+  .chip { position: fixed; left: 12px; top: calc(12px + env(safe-area-inset-top)); z-index: 6; display: flex; align-items: center; gap: 10px; height: 58px; padding: 6px 14px 6px 6px; border-radius: 16px; background: rgba(38, 38, 42, .62); border: 1px solid var(--line); max-width: calc(100vw - 90px); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); cursor: pointer; }
+  .chip img { width: 46px; height: 46px; border-radius: 11px; object-fit: cover; background: #fff; flex: none; }
+  .chip .ct { min-width: 0; }
+  .chip .nm { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 15px; }
+  .chip .nm span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chip .nm svg { flex: none; opacity: .75; }
+  .chip small { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: rgba(255, 255, 255, .78); margin-top: 2px; }
+  .chip small i { width: 7px; height: 7px; border-radius: 4px; background: #f5a524; }
+  .chip small i.live { background: #22c55e; }
+  .aitag { position: fixed; left: 12px; top: calc(94px + env(safe-area-inset-top)); z-index: 5; display: flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 99px; background: rgba(255, 255, 255, .22); color: #fff; font-size: 12px; font-weight: 700; backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+  /* top right: round buttons, one under the other */
+  .rail { position: fixed; right: 12px; top: calc(12px + env(safe-area-inset-top)); z-index: 6; display: flex; flex-direction: column; gap: 10px; }
+  .btn { width: 46px; height: 46px; border-radius: 23px; background: rgba(38, 38, 42, .62); border: 1px solid var(--line); color: #fff; display: grid; place-items: center; cursor: pointer; padding: 0; backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
+  .btn.on { background: #fff; color: var(--ink); }
+  /* right side: garment selector, opened by "Try on a garment" */
+  .gsel { position: fixed; right: 12px; top: 50%; transform: translateY(-38%); z-index: 6; display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 10px 7px; border-radius: 40px; background: rgba(255, 255, 255, .2); border: 1px solid rgba(255, 255, 255, .25); max-height: 56vh; overflow-y: auto; scrollbar-width: none; backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
+  .gsel::-webkit-scrollbar { display: none; }
+  .gsel button { flex: none; width: 46px; height: 46px; padding: 0; border: 0; border-radius: 50%; background: #fff; overflow: hidden; cursor: pointer; transition: width .15s, height .15s; }
+  .gsel button img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .gsel button.on { width: 58px; height: 58px; box-shadow: 0 0 0 3px #fff, 0 4px 14px rgba(0, 0, 0, .35); }
+  .gsel button:disabled { opacity: .5; }
+  /* bottom: try-on button, photo button, time pill */
+  .dock { position: fixed; left: 0; right: 0; bottom: calc(52px + env(safe-area-inset-bottom)); z-index: 6; display: flex; align-items: center; justify-content: center; gap: 12px; }
+  .pillbtn { display: flex; align-items: center; gap: 10px; height: 54px; padding: 0 26px; border-radius: 99px; border: 0; background: #fff; color: var(--ink); font: 700 16px Lato, system-ui, sans-serif; box-shadow: 0 6px 20px rgba(0, 0, 0, .25); cursor: pointer; }
+  .pillbtn:active { transform: scale(.97); }
+  .badge { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 6; display: none; gap: 8px; align-items: center; padding: 7px 14px; border-radius: 99px; background: rgba(38, 38, 42, .7); color: #fff; font-weight: 700; font-size: 12.5px; white-space: nowrap; backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+  .badge i { width: 8px; height: 8px; border-radius: 4px; background: var(--red); animation: blink 1.2s infinite; }
+  .snapflash { position: fixed; inset: 0; z-index: 9; background: #fff; opacity: 0; pointer-events: none; transition: opacity .25s; }
+  .snapflash.on { opacity: .8; transition: none; }
   .panel { position: fixed; left: 0; right: 0; bottom: 0; z-index: 5; padding: 26px 18px calc(22px + env(safe-area-inset-bottom)); background: linear-gradient(transparent, rgba(0, 0, 0, .55)); }
+  body.live .panel { bottom: calc(118px + env(safe-area-inset-bottom)); background: none; padding-top: 0; }
   .card { background: var(--glass); border: 1px solid var(--line); border-radius: 18px; padding: 14px; display: flex; gap: 12px; align-items: center; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
   .card b { display: block; font-size: 14px; }
   .card small { display: block; color: rgba(255, 255, 255, .6); font-size: 12px; margin-top: 2px; }
@@ -3576,7 +3601,7 @@ const LIVE_PAGE = `<!DOCTYPE html>
   .actions { display: flex; gap: 10px; margin-top: 12px; }
   .actions button { flex: 1; height: 48px; border-radius: 16px; border: 0; font-weight: 800; font-size: 14px; background: #fff; color: var(--ink); }
   .actions button.ghost { background: transparent; color: #fff; border: 1.5px solid var(--line); }
-  .strip { display: flex; gap: 10px; overflow-x: auto; padding: 4px 2px 12px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .strip-old { display: flex; gap: 10px; overflow-x: auto; padding: 4px 2px 12px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
   .strip::-webkit-scrollbar { display: none; }
   .strip button { flex: none; width: 64px; padding: 0; border: 0; background: none; color: #fff; text-align: center; }
   .strip img { width: 64px; height: 84px; object-fit: cover; border-radius: 14px; border: 2px solid var(--line); background: #222; display: block; }
@@ -3595,15 +3620,22 @@ const LIVE_PAGE = `<!DOCTYPE html>
 <canvas id="outfx" class="mirror"></canvas>
 <video id="pip" class="mirror" playsinline muted autoplay></video>
 
-<div class="top">
-  <button class="btn" id="close" aria-label="Close">✕</button>
-  <div class="chip"><img id="gimg" alt=""><span id="gname">Live try-on</span></div>
-  <button class="btn" id="flip" aria-label="Flip camera">⟲</button>
+<div class="chip" id="chip" role="button" aria-label="Change garment"><img id="gimg" alt=""><div class="ct"><div class="nm"><span id="gname">Live try-on</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.17 6.81a2.83 2.83 0 0 0-4-4L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z"/></svg></div><small><i id="gdot"></i><span id="gstate">Connecting</span></small></div></div>
+<div class="aitag hidden" id="aitag">AI Generated ✦</div>
+<div class="rail">
+  <button class="btn" id="close" aria-label="End try-on"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></svg></button>
+  <button class="btn" id="flip" aria-label="Flip camera"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/><path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5"/><circle cx="12" cy="12" r="3"/><path d="m18 22-3-3 3-3"/><path d="m6 2 3 3-3 3"/></svg></button>
+  <button class="btn" id="settings" aria-label="Show my camera"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
 </div>
-<div class="badge" id="badge"><i></i><span id="left">LIVE</span><span id="rate" style="opacity:.7;font-weight:600"></span></div>
+<div class="gsel hidden" id="strip" aria-label="Choose a garment"></div>
+<div class="dock hidden" id="dock">
+  <button class="pillbtn" id="tryon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 5a2 2 0 1 1 2 2v1.6"/><path d="M12 8.6 3.3 15.2A1.5 1.5 0 0 0 4.2 18h15.6a1.5 1.5 0 0 0 .9-2.8L12 8.6z"/></svg><span>Try on a garment</span></button>
+  <button class="btn" id="snap" aria-label="Save a photo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg></button>
+</div>
+<div class="badge" id="badge"><i></i><span id="left">REC</span></div>
+<div class="snapflash" id="snapflash"></div>
 
 <div class="panel">
-  <div class="strip hidden" id="strip" aria-label="Change garment"></div>
   <div class="card" id="card">
     <div class="spin" id="icon"></div>
     <div style="flex:1;min-width:0"><b id="title">Getting ready…</b><small id="sub">Checking the live server</small>
@@ -3793,7 +3825,7 @@ const LIVE_PAGE = `<!DOCTYPE html>
 
   let facing = 'user', stream = null, ws = null, sending = false, inflight = 0
   let cardTimer = 0, changing = null, current = '', garmentsLoaded = false
-  let prompt = '', refImage = '', endsAt = 0, phase = 'wait', closed = false, retries = 0, minutes = 5
+  let prompt = '', refImage = '', endsAt = 0, phase = 'wait', closed = false, retries = 0, minutes = 5, billed = false
   // WebRTC mode: camera and try-on travel as H.264 video through the TURN relay; JSON rides the "ctl" data channel
   let pc = null, dc = null, camSender = null, rtcMode = false, noRtc = false, rtcIn = 0, rtcOut = 0
   const ctlOpen = () => rtcMode ? !!dc && dc.readyState === 'open' : !!ws && ws.readyState === 1
@@ -3865,7 +3897,6 @@ const LIVE_PAGE = `<!DOCTYPE html>
     enc.toBlob(b => { inflight--; if (b && sending && ws && ws.readyState === 1) { ws.send(b); stats.up++ } }, 'image/jpeg', 0.5) // ~20 KB a frame
   }
   setInterval(() => {
-    if (phase === 'live') $('rate').textContent = (rtcMode ? \` · ↑\${rtcIn} ↓\${stats.down || rtcOut} fps\` : \` · ↑\${stats.up} ↓\${stats.down} fps\`)
       + (rtcMode ? ' · WebRTC' : ' · relay') + (fx.ok ? ' · sharp' : '') // route + whether the phone-side sharpening runs
     stats.up = 0; stats.down = 0
   }, 1000)
@@ -4066,8 +4097,14 @@ const LIVE_PAGE = `<!DOCTYPE html>
     if (shown.classList.contains('on')) return
     shown.classList.add('on')
     if (!changing) $('card').classList.add('hidden')
-    pip.style.display = 'block'
+    pip.style.display = showPip ? 'block' : 'none'
     $('badge').style.display = 'flex'
+    document.body.classList.add('live')
+    $('dock').classList.remove('hidden')
+    $('aitag').classList.remove('hidden')
+    $('gdot').className = 'live'
+    $('gstate').textContent = 'Live'
+    renderStrip()
   }
   requestAnimationFrame(render)
   /* ---------- change garment while live ---------- */
@@ -4086,9 +4123,15 @@ const LIVE_PAGE = `<!DOCTYPE html>
       renderStrip()
     } catch (_) { garmentsLoaded = false }
   }
+  let stripOpen = false, showPip = false
+  function setStrip(open) {
+    stripOpen = open && garments.length > 1 && phase === 'live'
+    $('tryon').classList.toggle('open', stripOpen)
+    renderStrip()
+  }
   function renderStrip() {
     const el = $('strip')
-    el.classList.toggle('hidden', garments.length < 2 || phase !== 'live')
+    el.classList.toggle('hidden', !stripOpen || garments.length < 2 || phase !== 'live')
     el.replaceChildren(...garments.map(g => {
       const b = document.createElement('button')
       b.className = String(g._id) === current ? 'on' : ''
@@ -4098,9 +4141,8 @@ const LIVE_PAGE = `<!DOCTYPE html>
       img.loading = 'lazy'
       img.alt = ''
       img.src = \`/api/live/\${SID}/garments/\${g._id}/image?k=\${encodeURIComponent(KEY)}\`
-      const t = document.createElement('span')
-      t.textContent = g.name
-      b.append(img, t)
+      b.title = g.name
+      b.append(img)
       b.onclick = () => changeGarment(g)
       return b
     }))
@@ -4133,6 +4175,11 @@ const LIVE_PAGE = `<!DOCTYPE html>
   function finish() {
     phase = 'ended'
     $('strip').classList.add('hidden')
+    $('dock').classList.add('hidden')
+    $('aitag').classList.add('hidden')
+    document.body.classList.remove('live')
+    $('gdot').className = ''
+    $('gstate').textContent = 'Ended'
     stopStream()
     api('/end', { method: 'POST' }).catch(() => {})
     out.classList.remove('on')
@@ -4156,6 +4203,7 @@ const LIVE_PAGE = `<!DOCTYPE html>
       show('Checking the live server…', 'Retrying', { spin: true }); return setTimeout(poll, 4000)
     }
     minutes = st.minutes || minutes
+    if (st.ratePerHour) billed = true
     if (st.status === 'processing' && st.endsAt) return connect() // reopened page: rejoin the running session
     if (st.status !== 'queued') return finish()
     if (st.ready) return connect()
@@ -4173,7 +4221,8 @@ const LIVE_PAGE = `<!DOCTYPE html>
   setInterval(() => {
     if (phase === 'live' && endsAt) {
       const left = (endsAt - Date.now()) / 1000
-      $('left').textContent = \`LIVE · \${fmt(left)} left\`
+      const used = Math.max(0, minutes * 60 - left)
+      $('left').textContent = (billed ? 'REC · ' + fmt(used) + ' billed · ' : 'REC · ') + fmt(left) + ' left'
       if (left <= 0) finish()
     }
   }, 1000)
@@ -4183,7 +4232,7 @@ const LIVE_PAGE = `<!DOCTYPE html>
     api('').then(st => {
       if (st && st.balance !== undefined) post({ type: 'balance', balance: st.balance })
       if (phase !== 'live' || !st || st.status === 'processing') return
-      if (/credits ran out/i.test(st.error || '')) return fail('Your credits ran out', 'Buy more credits in the Drape app to continue.', { code: 'INSUFFICIENT_CREDITS' })
+      if (/credits ran out/i.test(st.error || '')) return fail('Your credits ran out', 'Buy more credits in the TryonInteraktv app to continue.', { code: 'INSUFFICIENT_CREDITS' })
       finish()
     }).catch(() => {})
   }, 15000)
@@ -4198,6 +4247,34 @@ const LIVE_PAGE = `<!DOCTYPE html>
   }
   $('close').onclick = close
   $('done').onclick = close
+  $('tryon').onclick = () => {
+    if (garments.length < 2) return flash('Only one garment', 'Add more garments in the app to switch here.')
+    setStrip(!stripOpen)
+  }
+  $('chip').onclick = () => { if (phase === 'live' && garments.length > 1) setStrip(!stripOpen) }
+  $('settings').onclick = () => {
+    showPip = !showPip
+    $('settings').classList.toggle('on', showPip)
+    if (phase === 'live') pip.style.display = showPip ? 'block' : 'none'
+    flash(showPip ? 'Your camera is shown' : 'Camera preview hidden', showPip ? 'Small window at the bottom right' : 'Tap the gear to show it again')
+  }
+  // Photo of the current try-on frame: the app saves it to the gallery.
+  $('snap').onclick = () => {
+    const src = outv.classList.contains('on') || outv.dataset.live ? outv : out
+    const w = src.videoWidth || src.width, h = src.videoHeight || src.height
+    if (!w || !h) return
+    const c = document.createElement('canvas')
+    c.width = w
+    c.height = h
+    const x = c.getContext('2d')
+    x.translate(w, 0)
+    x.scale(-1, 1) // the screen shows a mirror image: save what the customer sees
+    x.drawImage(src, 0, 0, w, h)
+    const fl = $('snapflash')
+    fl.classList.add('on')
+    setTimeout(() => fl.classList.remove('on'), 60)
+    post({ type: 'snapshot', data: c.toDataURL('image/jpeg', 0.92) })
+  }
   $('again').onclick = () => post({ type: 'again' })
   $('flip').onclick = async () => {
     facing = facing === 'user' ? 'environment' : 'user'
@@ -4211,8 +4288,8 @@ const LIVE_PAGE = `<!DOCTYPE html>
   /* ---------- boot ---------- */
   async function boot() {
     if (!SID || !KEY) return fail('This try-on link is not valid', 'Start a live try-on from the app.')
-    if (!navigator.mediaDevices?.getUserMedia) return fail('Camera not supported here', 'Open the try-on from the Drape app.')
-    try { await openCamera() } catch (_) { return fail('Camera access needed', 'Allow the camera for Drape, then try again.', { code: 'CAMERA' }) }
+    if (!navigator.mediaDevices?.getUserMedia) return fail('Camera not supported here', 'Open the try-on from the TryonInteraktv app.')
+    try { await openCamera() } catch (_) { return fail('Camera access needed', 'Allow the camera for TryonInteraktv, then try again.', { code: 'CAMERA' }) }
     try {
       const st = await api('')
       $('gname').textContent = st.product?.name || 'Live try-on'
@@ -4293,7 +4370,7 @@ async function start() {
   if (seeded) console.log(`Seeded ${seeded} demo garments for guest mode`)
 
   const server = createApp().listen(config.port, () => {
-    console.log(`Drape server on :${config.port} · live video try-on · GPU: ${vastConfigured() ? 'Vast.ai' : 'not configured'}`)
+    console.log(`TryonInteraktv server on :${config.port} · live video try-on · GPU: ${vastConfigured() ? 'Vast.ai' : 'not configured'}`)
   })
   attachRelay(server) // phone <-> server <-> GPU video relay (no Cloudflare needed)
   server.requestTimeout = 16 * 60_000 // a live try-on upload can be slow on mobile data

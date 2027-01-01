@@ -28,36 +28,6 @@ export function Garments({ token, go, notify, reloadCatalog, navPad }) {
     }
   }, [token])
   useEffect(() => { load() }, [load])
-  useEffect(() => { if (data?.payments?.packs?.length && pack === null) setPack(data.payments.packs[Math.min(1, data.payments.packs.length - 1)]) }, [data, pack])
-
-  // Back from the Cashfree page in the browser: check the order (credits are added as soon as it is paid).
-  const checkOrder = useCallback(async () => {
-    const id = pendingOrder.current
-    if (!id) return
-    try {
-      const o = await request(`/api/payments/orders/${id}`, { token })
-      if (o.status === 'paid') { pendingOrder.current = null; onBalance(o.balance); notify(`Payment received: ${o.credits} credits added`) }
-      else if (o.status === 'failed' || o.status === 'expired') { pendingOrder.current = null; notify('The payment did not go through. No credits were added.') }
-      else notify('Payment not finished yet. If you paid, credits appear within a few minutes.')
-      load()
-    } catch (e) { notify(e.message) }
-  }, [token, onBalance, notify, load])
-  useEffect(() => {
-    const sub = AppState.addEventListener('change', st => { if (st === 'active') checkOrder() })
-    return () => sub.remove()
-  }, [checkOrder])
-
-  const buy = async () => {
-    if (!pack) return
-    const digits = phone.replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '')
-    if (!/^[6-9]\d{9}$/.test(digits)) { notify('Enter your 10-digit mobile number'); return }
-    setPaying(true)
-    try {
-      const o = await request('/api/payments/orders', { method: 'POST', token, body: { amount: pack, phone: digits } })
-      pendingOrder.current = o.orderId
-      await Linking.openURL(o.payUrl)
-    } catch (e) { notify(e.message) } finally { setPaying(false) }
-  }
 
   const toggle = async p => {
     try {
@@ -230,6 +200,36 @@ export function Credits({ token, back, notify, onBalance, user }) {
     } catch (e) { setError(e.message) }
   }, [token, onBalance])
   useEffect(() => { load() }, [load])
+  useEffect(() => { if (data?.payments?.packs?.length && pack === null) setPack(data.payments.packs[Math.min(1, data.payments.packs.length - 1)]) }, [data, pack])
+
+  // Back from the Cashfree page in the browser: check the order (credits are added as soon as it is paid).
+  const checkOrder = useCallback(async () => {
+    const id = pendingOrder.current
+    if (!id) return
+    try {
+      const o = await request(`/api/payments/orders/${id}`, { token })
+      if (o.status === 'paid') { pendingOrder.current = null; onBalance(o.balance); notify(`Payment received: ${o.credits} credits added`) }
+      else if (o.status === 'failed' || o.status === 'expired') { pendingOrder.current = null; notify('The payment did not go through. No credits were added.') }
+      else notify('Payment not finished yet. If you paid, credits appear within a few minutes.')
+      load()
+    } catch (e) { notify(e.message) }
+  }, [token, onBalance, notify, load])
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', st => { if (st === 'active') checkOrder() })
+    return () => sub.remove()
+  }, [checkOrder])
+
+  const buy = async () => {
+    if (!pack) return
+    const digits = phone.replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '')
+    if (!/^[6-9]\d{9}$/.test(digits)) { notify('Enter your 10-digit mobile number'); return }
+    setPaying(true)
+    try {
+      const o = await request('/api/payments/orders', { method: 'POST', token, body: { amount: pack, phone: digits } })
+      pendingOrder.current = o.orderId
+      await Linking.openURL(o.payUrl)
+    } catch (e) { notify(e.message) } finally { setPaying(false) }
+  }
 
   const send = async () => {
     const n = Number(amount)
@@ -296,7 +296,7 @@ export function Credits({ token, back, notify, onBalance, user }) {
         ) : null}
 
         <T w={800} size={17} style={{ marginTop: 22 }}>{data?.payments?.enabled ? 'Or request credits' : 'Request more credits'}</T>
-        <T size={12.5} color={colors.muted} style={{ marginTop: 4, lineHeight: 18 }}>Send a request to the Drape admin. Credits are added to your balance once it is approved.</T>
+        <T size={12.5} color={colors.muted} style={{ marginTop: 4, lineHeight: 18 }}>Send a request to the TryonInteraktv admin. Credits are added to your balance once it is approved.</T>
         <View style={[st.wrap, { marginTop: 12 }]}>
           {AMOUNTS.map(a => <Chip key={a} label={`${a}`} on={amount === String(a)} onPress={() => setAmount(String(a))} />)}
         </View>
