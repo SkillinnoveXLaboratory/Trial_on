@@ -349,6 +349,9 @@ const gpuServerSchema = new Schema({
   healthy: { type: Boolean, default: false },
   lastHealthyAt: Date,
   lastStartAt: Date,
+  runningSince: Date, // Vast container started, even if the worker never came up
+  lastWorkerAt: Date, // last successful heartbeat or authenticated worker report
+  lastStartupCheck: Date,
   lastStopAt: Date,
   failures: { type: Number, default: 0 },
   auto: { type: Boolean, default: false }, // rented by the auto-rent rule; destroyed and replaced when it fails
@@ -824,6 +827,24 @@ class VastClient {
     return this.request('POST', `/api/v0/instances/${encodeURIComponent(id)}/ssh/`, { ssh_key: key })
   }
 
+  // Vast can report a running container even when its launcher is stuck in a restart loop.
+  async startupError(id) {
+    const { result_url } = await this.request('PUT', `/api/v0/instances/request_logs/${id}/`, { tail: '12' })
+    const url = new URL(result_url)
+    if (url.origin !== 'https://s3.amazonaws.com' || !/^\/(public\.)?vast\.ai\/instance_logs\//.test(url.pathname)) return ''
+    // The log snapshot is uploaded asynchronously. Never send the Vast key to the log host.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await sleep(2000)
+      const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(5000) })
+      if (res.status === 404 || res.status === 403) continue
+      if (!res.ok) return ''
+      const lines = (await res.text()).split(/\r?\n/)
+      const failures = lines.filter(line => /^\/\.launch: line \d+: ssh: command not found$/.test(line.trim()))
+      return failures.length >= 3 ? 'Vast launcher repeatedly failed: ssh: command not found' : ''
+    }
+    return ''
+  }
+
   async createInstance(offerId, body) {
     const j = await this.request('PUT', `/api/v0/asks/${encodeURIComponent(offerId)}`, body)
     const id = Number(j.new_contract)
@@ -1173,13 +1194,15 @@ const DEAD = new Set(['exited', 'offline', 'unknown', 'destroyed'])
 const START_GRACE_MS = 3 * 60_000 // Vast may still report "exited" just after a start command
 const START_TIMEOUT_MS = 45 * 60_000 // first boot on a new machine installs WearAct + weights (~15 min)
 const PULL_TIMEOUT_MS = 15 * 60_000 // Vast "loading" (image download) on a new machine
+const WORKER_CHECK_MS = 2 * 60_000 // allow the worker environment to install before checking the launch log
+const WORKER_TIMEOUT_MS = 8 * 60_000 // no worker contact after the container has started
 const RESUME_TIMEOUT_MS = 8 * 60_000 // a server that was ready before loads in ~2.5 min; longer = its GPU is gone
 const LIVE_PING_MS = 60_000 // a live page pings every ~20 s; older = the customer left
 const JOB_WAIT_MS = 30 * 60_000
 const JOB_RUN_MS = 15 * 60_000
 const WAKE_HOLD_MS = 3 * 60_000
 const BOOT_ETA_S = 180 // stopped server → model loaded
-const NEW_BOOT_ETA_S = 1500 // freshly rented server: install + 23 GB of weights
+const NEW_BOOT_ETA_S = 1500 // freshly rented server: install + 13.6 GB of weights
 
 const state = {
   lastActivity: Date.now(),
@@ -1309,7 +1332,8 @@ async function refresh(settings) {
         sshHost: i.ssh_host || srv.sshHost,
         sshPort: i.ssh_port || srv.sshPort,
       })
-      if (srv.lastStatus !== 'running') { srv.healthy = false; srv.liveUrl = '' }
+      if (srv.lastStatus !== 'running') { srv.healthy = false; srv.liveUrl = ''; srv.runningSince = undefined }
+      else if (!srv.runningSince) srv.runningSince = new Date()
     }
     await srv.save()
   }
@@ -1326,7 +1350,9 @@ async function heartbeat(srv, stopAfterSeconds) {
       body: JSON.stringify({ stop_after_seconds: stopAfterSeconds, steps: state.steps === 1 ? 1 : 2 }),
     })
     const j = await r.json().catch(() => ({}))
-    srv.healthy = r.ok && j.ready === true
+    if (!r.ok || typeof j.ready !== 'boolean') throw new Error(`Worker heartbeat failed (${r.status})`)
+    srv.lastWorkerAt = new Date()
+    srv.healthy = j.ready
     srv.liveUrl = /^https:\/\/[a-z0-9.-]+$/i.test(j.live_url || '') ? j.live_url : ''
     Object.assign(srv, progressOf(j, srv.healthy))
     if (j.active > 0) touch() // someone is streaming right now
@@ -1335,13 +1361,14 @@ async function heartbeat(srv, stopAfterSeconds) {
     srv.healthy = false
   }
   if (srv.healthy) { srv.lastHealthyAt = new Date(); srv.failures = 0 }
-  await GpuServer.updateOne({ _id: srv._id }, { healthy: srv.healthy, lastHealthyAt: srv.lastHealthyAt, failures: srv.failures, liveUrl: srv.liveUrl || '', setupStage: srv.setupStage || '', setupPercent: srv.setupPercent || 0 })
+  await GpuServer.updateOne({ _id: srv._id }, { healthy: srv.healthy, lastHealthyAt: srv.lastHealthyAt, lastWorkerAt: srv.lastWorkerAt, failures: srv.failures, liveUrl: srv.liveUrl || '', setupStage: srv.setupStage || '', setupPercent: srv.setupPercent || 0 })
 }
 
 async function startServer(srv, why = 'manual') {
   await vast().setState(srv.vastId, 'running')
-  Object.assign(srv, { intendedStatus: 'running', lastStartAt: new Date(), statusMsg: '' })
-  await GpuServer.updateOne({ _id: srv._id }, { intendedStatus: 'running', lastStartAt: srv.lastStartAt })
+  const update = { intendedStatus: 'running', lastStartAt: new Date(), statusMsg: '', setupStage: '', setupPercent: 0 }
+  Object.assign(srv, update, { runningSince: undefined, lastStartupCheck: undefined })
+  await GpuServer.updateOne({ _id: srv._id }, { $set: update, $unset: { runningSince: 1, lastStartupCheck: 1 } })
   console.log(`[gpu] start #${srv.vastId} (${why})`)
 }
 
@@ -1401,6 +1428,31 @@ async function autoRent(g, why = 'no GPU could start') {
   }
 }
 
+// A running container with no worker is different from a worker reporting progress on a large download.
+async function startupFailure(s) {
+  if (s.setupStage?.startsWith('Setup failed')) return s.setupStage
+  if (!s.auto || s.lastStatus !== 'running' || !s.runningSince) return ''
+  const since = new Date(s.runningSince).getTime()
+  if (new Date(s.lastWorkerAt || 0).getTime() >= since) return ''
+  const elapsed = Date.now() - since
+  if (elapsed < WORKER_CHECK_MS) return ''
+  if (!s.lastStartupCheck && vast().startupError) {
+    s.lastStartupCheck = new Date()
+    await GpuServer.updateOne({ _id: s._id }, { lastStartupCheck: s.lastStartupCheck })
+    const reason = await vast().startupError(s.vastId).catch(() => '')
+    // A worker push may have arrived while Vast was preparing the log.
+    const latest = await GpuServer.findById(s._id).select('lastWorkerAt intendedStatus').lean()
+    if (!latest || latest.intendedStatus !== 'running' || new Date(latest.lastWorkerAt || 0).getTime() >= since) return ''
+    if (reason) return reason
+  }
+  if (elapsed >= WORKER_TIMEOUT_MS) return 'No worker response after 8 minutes with the container running'
+  if (!s.setupStage) {
+    s.setupStage = 'Waiting for the GPU worker to respond'
+    await GpuServer.updateOne({ _id: s._id, setupStage: '' }, { setupStage: s.setupStage })
+  }
+  return ''
+}
+
 // Make sure `want` enabled servers are ready, busy or starting; fail over to the next on errors, rent one more
 // (one a tick) when the stopped ones cannot cover it.
 async function ensurePool(servers, why, g, want = 1) {
@@ -1420,23 +1472,26 @@ async function ensurePool(servers, why, g, want = 1) {
     if (s.lastStatus === 'running' && pushRecent(s) && since < START_TIMEOUT_MS) since = 0
     // A new machine still downloading the Docker image after 15 min has a slow link: try another one.
     const slowPull = s.auto && !s.lastHealthyAt && ['loading', 'created', 'scheduling'].includes(s.lastStatus) && since > PULL_TIMEOUT_MS
-    const stuck = (st === 'starting' && since > limit) || slowPull
+    const failure = st === 'starting' ? await startupFailure(s) : ''
+    const stuck = (st === 'starting' && since > limit) || slowPull || !!failure
     if (st === 'offline' || stuck) {
       s.failures = (s.failures || 0) + 1
-      s.statusMsg = slowPull ? 'Docker image download too slow on this machine' : stuck ? 'Did not become ready in time' : `Vast reports ${s.lastStatus}${s.statusMsg ? ': ' + s.statusMsg : ''}`.slice(0, 300)
-      await GpuServer.updateOne({ _id: s._id }, { failures: s.failures, statusMsg: s.statusMsg })
-      if (s.auto && g?.autoRent) { await retire(s, s.statusMsg); continue }
+      s.statusMsg = failure || (slowPull ? 'Docker image download too slow on this machine' : stuck ? 'Did not become ready in time' : `Vast reports ${s.lastStatus}${s.statusMsg ? ': ' + s.statusMsg : ''}`.slice(0, 300))
+      if (failure) s.setupStage = failure.startsWith('Setup failed') ? failure : `Setup failed: ${failure}`
+      await GpuServer.updateOne({ _id: s._id }, { failures: s.failures, statusMsg: s.statusMsg, setupStage: s.setupStage })
+      if (s.auto && g?.autoRent && want > 0) { await retire(s, s.statusMsg); continue }
       try { await stopServer(s, 'failover') } catch { /* already down */ }
       s.intendedStatus = 'stopped'
     }
   }
+  if (!want) return
   pool = pool.filter(s => s.lastStatus !== 'destroyed')
   const up = s => ['ready', 'busy', 'starting'].includes(serverState(s))
   let need = want - pool.filter(up).length
   if (state.renting || need <= 0) return
 
   const recentFail = s => (s.failures || 0) >= 2 && s.lastStartAt && Date.now() - new Date(s.lastStartAt).getTime() < 30 * 60_000
-  const idle = pool.filter(s => !up(s))
+  const idle = pool.filter(s => !up(s) && !s.setupStage?.startsWith('Setup failed'))
   const candidates = [...idle.filter(s => !recentFail(s)), ...idle.filter(recentFail)]
   for (const s of candidates) {
     try {
@@ -1473,7 +1528,7 @@ async function workerPush(vastId, token, body = {}) {
   if (!srv) return null
   const ready = body.ready === true && srv.lastStatus === 'running'
   const liveUrl = ready && /^https:\/\/[a-z0-9.-]+$/i.test(body.live_url || '') ? body.live_url : ''
-  const upd = { healthy: ready, liveUrl, lastPushAt: new Date(), ...progressOf(body, ready), ...(ready ? { lastHealthyAt: new Date(), failures: 0 } : {}) }
+  const upd = { healthy: ready, liveUrl, lastPushAt: new Date(), lastWorkerAt: new Date(), ...progressOf(body, ready), ...(ready ? { lastHealthyAt: new Date(), failures: 0 } : {}) }
   await GpuServer.updateOne({ _id: srv._id }, upd)
   if (Number(body.active) > 0) touch()
   const steps = (await getSettings()).gpu.denoiseSteps === 1 ? 1 : 2 // from the settings, so a server restart cannot flip it
@@ -1641,6 +1696,9 @@ async function tick() {
         if (serverState(s) !== 'ready' || busyLive.has(String(s._id)) || state.busy.has(String(s._id))) continue
         try { await stopServer(s, `pool size ${poolSize}`); extra-- } catch (e) { state.lastError = e.message }
       }
+    } else if (servers.some(s => s.auto && serverState(s) === 'starting')) {
+      // A first boot can fail after the last customer leaves. Stop it without renting a replacement.
+      await ensurePool(servers.filter(s => s.auto && serverState(s) === 'starting'), 'idle setup check', g, 0)
     }
 
     // dispatch waiting jobs to free ready servers

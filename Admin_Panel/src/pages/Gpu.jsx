@@ -591,10 +591,13 @@ export default function Gpu() {
                       <Badge status={s.state}>{STATE_TEXT[s.state] || s.state}</Badge>
                       {s.live && <Badge tone="dark">Customer live</Badge>}
                     </div>
-                    {s.state !== "ready" && s.state !== "off" && s.setupStage && (
+                    {s.setupStage?.startsWith("Setup failed") && (
+                      <p className="mt-1.5 max-w-56 text-xs text-rose-600">{s.setupStage}</p>
+                    )}
+                    {s.state !== "ready" && s.state !== "off" && s.setupStage && !s.setupStage.startsWith("Setup failed") && (
                       <div className="mt-1.5 w-44" title={s.setupStage}>
                         <div className="h-1.5 rounded-full bg-gray-200 overflow-hidden"><div className="h-full bg-ink transition-all" style={{ width: `${Math.max(3, s.setupPercent)}%` }} /></div>
-                        <p className={`text-[10px] mt-0.5 truncate ${s.setupStage.startsWith("Setup failed") ? "text-rose-500" : "text-blue-600"}`}>{s.setupStage.startsWith("Setup failed") ? s.setupStage : `${s.setupPercent}% · ${s.setupStage}`}</p>
+                        <p className="text-[10px] mt-0.5 text-blue-600">{s.setupPercent}% · {s.setupStage}</p>
                       </div>
                     )}
                     {s.instanceKey && s.state !== "ready" && !s.setupStage && s.setupState && (

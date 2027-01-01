@@ -545,6 +545,55 @@ describe('GPU manager (Vast.ai)', () => {
   })
 })
 
+describe('GPU startup diagnostics', () => {
+  let fake
+  let id
+  before(async () => {
+    await GpuServer.deleteMany({})
+    await Job.updateMany({ status: { $in: ['queued', 'starting_gpu', 'processing'] } }, { status: 'failed' })
+    await setSettings({ 'gpu.power': 'auto', 'gpu.autoRent': true, 'gpu.schedule.enabled': false })
+    fake = makeFakeVast()
+    setVastClient(fake)
+    gpu._resetForTests()
+    gpu._setActivity(Date.now() - 10 * 60_000)
+    id = 7990
+  })
+
+  async function starting(heartbeat) {
+    id++
+    const started = new Date(Date.now() - 3 * 60_000)
+    fake.instances.set(id, {
+      id, actual_status: 'running', intended_status: 'running', public_ipaddr: '10.0.0.1',
+      ports: { '8000/tcp': [{ HostPort: '41000' }] },
+    })
+    gpu.setWorkerFetch(heartbeat)
+    return GpuServer.create({
+      vastId: id, auto: true, enabled: true, lastStatus: 'running', intendedStatus: 'running',
+      lastStartAt: started, runningSince: started,
+    })
+  }
+
+  test('stops an idle GPU with a broken Vast launcher and does not rent another', async () => {
+    const srv = await starting(async () => { throw new Error('Empty reply') })
+    fake.startupError = async () => 'Vast launcher repeatedly failed: ssh: command not found'
+    await gpu.tick()
+    const saved = await GpuServer.findById(srv._id)
+    assert.equal(saved.intendedStatus, 'stopped')
+    assert.match(saved.setupStage, /ssh: command not found/)
+    assert.deepEqual(fake.calls, [['stopped', id]])
+  })
+
+  test('keeps a GPU that reports download progress even after eight minutes', async () => {
+    const srv = await starting(async () => Response.json({ ready: false, loading: true, setup: { stage: 'Downloading from VPS', percent: 40 } }))
+    await GpuServer.updateOne({ _id: srv._id }, { runningSince: new Date(Date.now() - 9 * 60_000) })
+    await gpu.tick()
+    const saved = await GpuServer.findById(srv._id)
+    assert.equal(saved.intendedStatus, 'running')
+    assert.equal(saved.setupPercent, 40)
+    assert.equal(saved.lastStartupCheck, undefined)
+  })
+})
+
 /* ---------- live sessions + auto-rent (RTX 5090 profile) ---------- */
 describe('Live try-on with auto-rented GPUs', () => {
   let fake
