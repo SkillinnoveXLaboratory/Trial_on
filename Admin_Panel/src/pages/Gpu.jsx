@@ -269,7 +269,7 @@ function SpeedCard({ gpu }) {
 // GPU tiers: one click sets the auto-rent GPU model and price range. Only GPUs rented from then on follow it.
 const TIERS = [
   { id: "low", name: "Low", price: "up to $0.30/h", text: "RTX 5090 at the lowest prices · 20–25 FPS · fewer offers, renting can take longer", gpuNames: ["RTX 5090"], min: 0, max: 0.3 },
-  { id: "medium", name: "Medium", price: "$0.40–0.50/h", text: "RTX 5090 · 20–25 FPS · usually available · recommended", gpuNames: ["RTX 5090"], min: 0.4, max: 0.5 },
+  { id: "medium", name: "Medium", price: "$0.30–0.70/h", text: "RTX 5090 · 20–25 FPS · usually available · recommended", gpuNames: ["RTX 5090"], min: 0.3, max: 0.7 },
   { id: "high", name: "High", price: "$1.60–2.50/h", text: "H100 · faster, roughly 30+ FPS (estimate) · same picture quality", gpuNames: ["H100 SXM", "H100 PCIE", "H100 NVL"], min: 1.6, max: 2.5 },
 ];
 const nameKey = (list) => [...(list || [])].map((n) => n.trim().toLowerCase()).sort().join(",");
