@@ -365,6 +365,7 @@ const gpuServerSchema = new Schema({
   setupTries: { type: Number, default: 0 },
   setupStage: { type: String, default: '' }, // what the GPU is doing now, from its worker
   setupPercent: { type: Number, default: 0 },
+  setupProgressAt: { type: Date, default: null }, // last time the stage or percent moved (a slow download is not a stuck one)
   lastPushAt: Date, // last status the worker sent us itself (works without an open port)
   liveUrl: { type: String, default: '' }, // https tunnel to the worker, reported by its heartbeat
   createdBy: ref('User'),
@@ -1193,6 +1194,8 @@ function _resetSetupForTests() { running.clear() }
 const DEAD = new Set(['exited', 'offline', 'unknown', 'destroyed'])
 const START_GRACE_MS = 3 * 60_000 // Vast may still report "exited" just after a start command
 const START_TIMEOUT_MS = 45 * 60_000 // first boot on a new machine installs WearAct + weights (~15 min)
+const STALL_MS = 12 * 60_000 // past START_TIMEOUT_MS a first boot is kept while its progress still moves within this time
+const FIRST_BOOT_MAX_MS = 100 * 60_000 // ...but never longer than this
 const PULL_TIMEOUT_MS = 15 * 60_000 // Vast "loading" (image download) on a new machine
 const WORKER_CHECK_MS = 2 * 60_000 // allow the worker environment to install before checking the launch log
 const WORKER_TIMEOUT_MS = 8 * 60_000 // no worker contact after the container has started
@@ -1231,6 +1234,11 @@ function progressOf(j, ready) {
   if (ready) return { setupStage: 'Ready', setupPercent: 100, setupTries: 0 }
   const p = j?.setup || {}
   return { setupStage: String(p.stage || (j?.loading ? 'Loading the model' : '')).slice(0, 120), setupPercent: Math.max(0, Math.min(99, Math.round(Number(p.percent) || 0))) }
+}
+// Stamps setupProgressAt when the worker's stage text (it carries the GB count) or percent changed.
+function withProgressStamp(srv, upd) {
+  if (upd.setupStage !== undefined && (upd.setupStage !== (srv.setupStage || '') || upd.setupPercent !== (srv.setupPercent || 0))) upd.setupProgressAt = new Date()
+  return upd
 }
 const pushRecent = srv => srv.lastPushAt && Date.now() - new Date(srv.lastPushAt).getTime() < 60_000
 
@@ -1354,19 +1362,20 @@ async function heartbeat(srv, stopAfterSeconds) {
     srv.lastWorkerAt = new Date()
     srv.healthy = j.ready
     srv.liveUrl = /^https:\/\/[a-z0-9.-]+$/i.test(j.live_url || '') ? j.live_url : ''
-    Object.assign(srv, progressOf(j, srv.healthy))
+    const prog = withProgressStamp(srv, progressOf(j, srv.healthy))
+    Object.assign(srv, prog)
     if (j.active > 0) touch() // someone is streaming right now
   } catch {
     if (pushRecent(srv)) return
     srv.healthy = false
   }
   if (srv.healthy) { srv.lastHealthyAt = new Date(); srv.failures = 0 }
-  await GpuServer.updateOne({ _id: srv._id }, { healthy: srv.healthy, lastHealthyAt: srv.lastHealthyAt, lastWorkerAt: srv.lastWorkerAt, failures: srv.failures, liveUrl: srv.liveUrl || '', setupStage: srv.setupStage || '', setupPercent: srv.setupPercent || 0 })
+  await GpuServer.updateOne({ _id: srv._id }, { healthy: srv.healthy, lastHealthyAt: srv.lastHealthyAt, lastWorkerAt: srv.lastWorkerAt, failures: srv.failures, liveUrl: srv.liveUrl || '', setupStage: srv.setupStage || '', setupPercent: srv.setupPercent || 0, ...(srv.setupProgressAt ? { setupProgressAt: srv.setupProgressAt } : {}) })
 }
 
 async function startServer(srv, why = 'manual') {
   await vast().setState(srv.vastId, 'running')
-  const update = { intendedStatus: 'running', lastStartAt: new Date(), statusMsg: '', setupStage: '', setupPercent: 0 }
+  const update = { intendedStatus: 'running', lastStartAt: new Date(), statusMsg: '', setupStage: '', setupPercent: 0, setupProgressAt: null }
   Object.assign(srv, update, { runningSince: undefined, lastStartupCheck: undefined })
   await GpuServer.updateOne({ _id: srv._id }, { $set: update, $unset: { runningSince: 1, lastStartupCheck: 1 } })
   console.log(`[gpu] start #${srv.vastId} (${why})`)
@@ -1473,10 +1482,12 @@ async function ensurePool(servers, why, g, want = 1) {
     // A new machine still downloading the Docker image after 15 min has a slow link: try another one.
     const slowPull = s.auto && !s.lastHealthyAt && ['loading', 'created', 'scheduling'].includes(s.lastStatus) && since > PULL_TIMEOUT_MS
     const failure = st === 'starting' ? await startupFailure(s) : ''
-    const stuck = (st === 'starting' && since > limit) || slowPull || !!failure
+    // First boot past 45 min: keep it while the download / install still moves (at most FIRST_BOOT_MAX_MS).
+    const moving = !s.lastHealthyAt && s.lastStatus === 'running' && s.setupProgressAt && Date.now() - new Date(s.setupProgressAt).getTime() < STALL_MS && since < FIRST_BOOT_MAX_MS
+    const stuck = (st === 'starting' && since > limit && !moving) || slowPull || !!failure
     if (st === 'offline' || stuck) {
       s.failures = (s.failures || 0) + 1
-      s.statusMsg = failure || (slowPull ? 'Docker image download too slow on this machine' : stuck ? 'Did not become ready in time' : `Vast reports ${s.lastStatus}${s.statusMsg ? ': ' + s.statusMsg : ''}`.slice(0, 300))
+      s.statusMsg = failure || (slowPull ? 'Docker image download too slow on this machine' : stuck ? (s.setupStage ? `Did not become ready in time (stopped at: ${s.setupStage})`.slice(0, 300) : 'Did not become ready in time') : `Vast reports ${s.lastStatus}${s.statusMsg ? ': ' + s.statusMsg : ''}`.slice(0, 300))
       if (failure) s.setupStage = failure.startsWith('Setup failed') ? failure : `Setup failed: ${failure}`
       await GpuServer.updateOne({ _id: s._id }, { failures: s.failures, statusMsg: s.statusMsg, setupStage: s.setupStage })
       if (s.auto && g?.autoRent && want > 0) { await retire(s, s.statusMsg); continue }
@@ -1528,7 +1539,7 @@ async function workerPush(vastId, token, body = {}) {
   if (!srv) return null
   const ready = body.ready === true && srv.lastStatus === 'running'
   const liveUrl = ready && /^https:\/\/[a-z0-9.-]+$/i.test(body.live_url || '') ? body.live_url : ''
-  const upd = { healthy: ready, liveUrl, lastPushAt: new Date(), lastWorkerAt: new Date(), ...progressOf(body, ready), ...(ready ? { lastHealthyAt: new Date(), failures: 0 } : {}) }
+  const upd = { healthy: ready, liveUrl, lastPushAt: new Date(), lastWorkerAt: new Date(), ...withProgressStamp(srv, progressOf(body, ready)), ...(ready ? { lastHealthyAt: new Date(), failures: 0 } : {}) }
   await GpuServer.updateOne({ _id: srv._id }, upd)
   if (Number(body.active) > 0) touch()
   const steps = (await getSettings()).gpu.denoiseSteps === 1 ? 1 : 2 // from the settings, so a server restart cannot flip it

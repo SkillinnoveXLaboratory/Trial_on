@@ -592,6 +592,24 @@ describe('GPU startup diagnostics', () => {
     assert.equal(saved.setupPercent, 40)
     assert.equal(saved.lastStartupCheck, undefined)
   })
+
+  test('first boot past 45 min: kept while the download moves, replaced once it freezes', async () => {
+    let pct = 70
+    const srv = await starting(async () => Response.json({ ready: false, loading: true, setup: { stage: `Downloading from VPS: ${pct / 10} of 13.6 GB`, percent: pct } }))
+    const old = new Date(Date.now() - 50 * 60_000)
+    await GpuServer.updateOne({ _id: srv._id }, { lastStartAt: old, runningSince: old, lastWorkerAt: new Date(), setupStage: 'Downloading from VPS: 6.9 of 13.6 GB', setupPercent: 69 })
+    await gpu.tick()
+    let saved = await GpuServer.findById(srv._id)
+    assert.equal(saved.lastStatus, 'running')
+    assert.equal(saved.intendedStatus, 'running')
+    assert.ok(saved.setupProgressAt)
+    // no change for 13 minutes: now it is stuck and gets replaced
+    await GpuServer.updateOne({ _id: srv._id }, { setupStage: 'Downloading from VPS: 7 of 13.6 GB', setupPercent: 70, setupProgressAt: new Date(Date.now() - 13 * 60_000) })
+    await gpu.tick()
+    saved = await GpuServer.findById(srv._id)
+    assert.ok(saved.lastStatus === 'destroyed' || saved.intendedStatus === 'stopped') // idle: stopped; with a customer waiting: destroyed and replaced
+    assert.match(saved.statusMsg, /stopped at: Downloading from VPS/)
+  })
 })
 
 /* ---------- live sessions + auto-rent (RTX 5090 profile) ---------- */

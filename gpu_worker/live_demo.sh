@@ -105,9 +105,9 @@ for item in files:
     print(name, size, path)
 ')
 # Parallel download: every file at once, and the big files split into 256 MB byte ranges, about
-# DRAPE_DL_JOBS (default 16) connections together. One connection from a single VPS is usually far
+# DRAPE_DL_JOBS (default 8, leaving VPS bandwidth for live customers) connections together. One connection from a single VPS is usually far
 # below its real bandwidth. Each range resumes where it stopped; a finished file is never fetched again.
-DL_JOBS="${DRAPE_DL_JOBS:-16}"; [[ "$DL_JOBS" =~ ^[0-9]+$ ]] && [ "$DL_JOBS" -ge 1 ] && [ "$DL_JOBS" -le 64 ] || DL_JOBS=16
+DL_JOBS="${DRAPE_DL_JOBS:-8}"; [[ "$DL_JOBS" =~ ^[0-9]+$ ]] && [ "$DL_JOBS" -ge 1 ] && [ "$DL_JOBS" -le 64 ] || DL_JOBS=8
 CHUNK=$((256 * 1024 * 1024))
 # fetch_range <id> <start> <end> <out>: appends the missing tail of one byte range, own retries (no duplicate bytes).
 fetch_range() {
