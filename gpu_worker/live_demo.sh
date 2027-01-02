@@ -66,7 +66,17 @@ if ! "$PY" -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1
 fi
 uv pip install -q -p "$PY" -r "$REPO/requirements.txt"
 export DRAPE_QUANT="${DRAPE_QUANT:-auto}"  # 8-bit DiT: fp8 on RTX 40xx/50xx (about 1.5x faster), int8 on older; none = bf16
-case "$DRAPE_QUANT" in none|"") ;; *) uv pip install -q -p "$PY" torchao || echo "torchao install failed: 8-bit runtime off" ;; esac
+# torchao must match the installed PyTorch: a mismatched build imports with "Unable to import torchao Tensor
+# objects" and the model silently runs in bf16 (slower, more VRAM). Take it from PyTorch's own index first.
+tao_ok() { "$PY" -c "import torchao.quantization as tq, sys; sys.exit(0 if hasattr(tq, 'Float8DynamicActivationFloat8WeightConfig') or hasattr(tq, 'float8_dynamic_activation_float8_weight') else 1)" 2>/dev/null; }
+case "$DRAPE_QUANT" in none|"") ;; *)
+  if ! tao_ok; then
+    uv pip install -q -p "$PY" torchao --index-url https://download.pytorch.org/whl/cu128 2>/dev/null || true
+    tao_ok || uv pip install -q -p "$PY" torchao || true
+  fi
+  if tao_ok; then echo "8-bit runtime: torchao $("$PY" -c 'import torchao; print(torchao.__version__)') ready"
+  else echo "8-bit runtime OFF: torchao does not work with this PyTorch, the model runs in bf16"; fi ;;
+esac
 "$PY" -c "import torch; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'gpu', torch.cuda.get_device_name(0))"
 
 say "Weights: finding the model source"
@@ -210,6 +220,19 @@ ln -sf drape36_decoder_weights.pth "$TAE_WEIGHTS"
 cp "$HERE/wearact_tiny_vae.py" "$TAE_DIR/"
 "$PY" "$HERE/wearact_patch.py" "$REPO"
 
+# Two GPUs in the machine: the main model (DiT) runs on GPU 0 and WearAct's full-quality video encoder on
+# GPU 1 (WearAct's own --multi-gpu mode, sequence-parallel size 1 + independent encoder). The full encoder
+# is sharper than the tiny one (30.6 vs 23.6 on the test clip) and costs GPU 0 no FPS there.
+# Opt-in: DRAPE_SPLIT_GPU=1 (or "1" in /root/drape/split_gpu). Default: single GPU, tiny encoder + decoder.
+NGPU=$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ' || true)
+SPLIT="${DRAPE_SPLIT_GPU:-$(cat /root/drape/split_gpu 2>/dev/null || echo 0)}"  # off unless 1: testing on one GPU
+GPU_ARGS=(--single-gpu --gpus 0); SPLIT_ENV=(); GPU_MODE="single GPU"
+if [ "$NGPU" -ge 2 ] && [ "$SPLIT" = "1" ]; then
+  GPU_ARGS=(--multi-gpu --gpus 0,1); SPLIT_ENV=(WAN_SP_SIZE=1 WAN_VAE_ENCODER_INDEPENDENT=1)
+  GPU_MODE="2 GPUs: model on GPU 0, full encoder on GPU 1"
+  : "${DRAPE_TINY_ENCODER:=0}"
+fi
+
 TINY_ENV=()
 if [ "${DRAPE_TINY_VAE:-1}" = "1" ]; then
   TINY_ENV=(WAN_TINY_DECODER="$TAE_WEIGHTS")
@@ -232,12 +255,12 @@ else
   STEPS=2
 fi
 
-say "Starting the live web studio (single GPU, 480p, $STEPS step(s)) on 127.0.0.1:7997"
+say "Starting the live web studio ($GPU_MODE, 480p, $STEPS step(s)) on 127.0.0.1:7997"
 pkill -f "$PROC" 2>/dev/null || true
 sleep 2
 cd "$REPO"
-env "${TINY_ENV[@]}" "${STEP_ENV[@]}" WAN_PYTHON="$PY" WAN_REPORT_TIMING=1 \
-  nohup bash demo/run.sh --single-gpu --gpus 0 --weights-dir "$W" --wan-ckpt "$CHECKPOINT" >"$LOG" 2>&1 < /dev/null &
+env "${TINY_ENV[@]}" "${STEP_ENV[@]}" "${SPLIT_ENV[@]}" WAN_PYTHON="$PY" WAN_REPORT_TIMING=1 \
+  nohup bash demo/run.sh "${GPU_ARGS[@]}" --weights-dir "$W" --wan-ckpt "$CHECKPOINT" >"$LOG" 2>&1 < /dev/null &
 echo "$STEPS" > /root/drape/steps_running 2>/dev/null || true
 echo "pid $!  ·  log: $LOG  ·  tiny VAE: ${DRAPE_TINY_VAE:-1} (tiny encoder: ${TINY_ENC:-1})  ·  steps: $STEPS"
 

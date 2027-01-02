@@ -48,7 +48,7 @@ command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq cur
 if ! command -v uv >/dev/null; then curl -LsSf https://astral.sh/uv/install.sh | sh; fi
 export PATH="$HOME/.local/bin:$PATH"
 
-for f in live_demo.sh wearact_patch.py wearact_tiny_vae.py drape_fp8.py worker.py; do
+for f in live_demo.sh wearact_patch.py wearact_tiny_vae.py drape_fp8.py worker.py drape_bench.py drape_monitor.sh; do
   if curl -fsSL "$SRC/$f" -o "$D/$f.new"; then
     mv "$D/$f.new" "$D/$f"
   elif [ "$f" = live_demo.sh ]; then
@@ -61,11 +61,24 @@ for f in live_demo.sh wearact_patch.py wearact_tiny_vae.py drape_fp8.py worker.p
 done
 # optional: WebRTC live video (the worker runs without it)
 curl -fsSL "$SRC/rtc.py" -o "$D/rtc.py.new" && mv "$D/rtc.py.new" "$D/rtc.py" || echo "rtc.py not downloaded: WebRTC off"
-# Use optional sharpening only when both of its weights are already on the GPU.
+# Real-ESRGAN sharpening of every live frame: on (strength 0.5; "0" in $D/sr turns it off).
+# Its two small weight files (~5 MB each, BSD-3, official Real-ESRGAN release) are fetched here so a new
+# machine has them; only if that fails is sharpening switched off for this boot.
 curl -fsSL "$SRC/drape_sr.py" -o "$D/drape_sr.py.new" && mv "$D/drape_sr.py.new" "$D/drape_sr.py" || echo "drape_sr.py not downloaded: frames not sharpened"
 [ -f "$D/sr" ] || echo 0.5 > "$D/sr"
-if [ ! -f "$D/sr_weights/realesr-general-x4v3.pth" ] || [ ! -f "$D/sr_weights/realesr-general-wdn-x4v3.pth" ]; then
+mkdir -p "$D/sr_weights"
+for w in realesr-general-x4v3.pth realesr-general-wdn-x4v3.pth; do
+  if [ ! -s "$D/sr_weights/$w" ] || [ "$(stat -c %s "$D/sr_weights/$w")" -lt 1000000 ]; then
+    curl -fsSL --retry 3 --connect-timeout 20 -o "$D/sr_weights/$w.part" "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/$w" \
+      && [ "$(stat -c %s "$D/sr_weights/$w.part")" -gt 1000000 ] && mv -f "$D/sr_weights/$w.part" "$D/sr_weights/$w" \
+      || { rm -f "$D/sr_weights/$w.part"; echo "Real-ESRGAN weight $w not downloaded"; }
+  fi
+done
+if [ -s "$D/sr_weights/realesr-general-x4v3.pth" ] && [ -s "$D/sr_weights/realesr-general-wdn-x4v3.pth" ]; then
+  echo "sharpening: on (Real-ESRGAN, strength $(cat "$D/sr"))"
+else
   export DRAPE_SR=0
+  echo "sharpening: OFF (Real-ESRGAN weights missing)"
 fi
 
 if [ ! -x "$D/cloudflared" ]; then
